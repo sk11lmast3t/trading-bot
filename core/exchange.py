@@ -21,6 +21,9 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
+# Exchanges whose public candle endpoint returns at most this many rows per request.
+_CANDLE_REQUEST_CAPS = {'kucoinfutures': 200}
+
 
 class OrderState(Enum):
     PENDING = "pending"
@@ -482,13 +485,43 @@ class PaperExchange:
                                name, e)
         logger.info("Pinned candle source to %s", getattr(self._current_public, 'id', name))
 
+    @staticmethod
+    def _fetch_ohlcv_paged(ex, symbol, timeframe, limit, since, cap):
+        """Fetch ``limit`` newest candles from an exchange that caps one request.
+
+        KuCoin Futures returns at most ``cap`` candles starting at the window
+        start, so a single large request returns the OLDEST candles and the
+        newest ones look stale. Walk forward in ``cap``-sized pages instead.
+        """
+        step = int(ex.parse_timeframe(timeframe) * 1000)
+        now_ms = int(ex.milliseconds())
+        start = int(since) if since is not None else now_ms - int(limit) * step
+        rows, seen = [], set()
+        for _ in range(int(math.ceil(limit / cap)) + 2):
+            page = ex.fetch_ohlcv(symbol, timeframe, since=start, limit=cap)
+            if not page:
+                break
+            for row in page:
+                if row[0] not in seen:
+                    seen.add(row[0])
+                    rows.append(row)
+            newest = page[-1][0]
+            if newest + step >= now_ms:
+                break
+            start = newest + step
+        rows.sort(key=lambda row: row[0])
+        return rows[-int(limit):]
+
     def fetch_ohlcv(self, symbol: str, timeframe: str = '1m', limit: int = 200, since=None):
         ex = self._current_public
         if ex is None:
             logger.error("no pinned candle exchange for %s %s; skipping", symbol, timeframe)
             return None
         try:
-            if since is None:
+            cap = _CANDLE_REQUEST_CAPS.get(getattr(ex, 'id', ''))
+            if cap and limit > cap:
+                ohlcv = self._fetch_ohlcv_paged(ex, symbol, timeframe, limit, since, cap)
+            elif since is None:
                 ohlcv = ex.fetch_ohlcv(symbol, timeframe, limit=limit)
             else:
                 ohlcv = ex.fetch_ohlcv(symbol, timeframe, since=int(since), limit=limit)
