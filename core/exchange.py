@@ -625,6 +625,27 @@ class PaperExchange:
             return entry * (1.0 - 1.0 / leverage + maintenance)
         return entry * (1.0 + 1.0 / leverage - maintenance)
 
+    @staticmethod
+    def _min_amount_in_base_units(market, limits):
+        """Smallest order size in base-currency units, or None if there is no limit.
+
+        ccxt reports ``limits.amount.min`` in contracts for futures markets, while
+        paper orders are sized in base units. One contract is ``contractSize`` base
+        units (KuCoin Futures SOL: 0.1), so the limit is scaled by it. Markets with
+        no usable contractSize (spot) are left unscaled.
+        """
+        min_amount = (limits.get('amount') or {}).get('min')
+        if min_amount is None:
+            return None
+        contract_size = market.get('contractSize') if isinstance(market, dict) else None
+        try:
+            contract_size = float(contract_size)
+        except (TypeError, ValueError):
+            contract_size = 1.0
+        if not math.isfinite(contract_size) or contract_size <= 0:
+            contract_size = 1.0
+        return float(min_amount) * contract_size
+
     def create_market_order(self, symbol: str, side: str, amount: float, params: dict = None) -> Dict:
         self._simulate_latency()
         params = params if isinstance(params, dict) else {}
@@ -703,13 +724,13 @@ class PaperExchange:
             market = metadata.get(symbol, {}) if isinstance(metadata, dict) else {}
             limits = market.get('limits', {}) if isinstance(market, dict) else {}
             min_cost = ((limits.get('cost') or {}).get('min'))
-            min_amount = ((limits.get('amount') or {}).get('min'))
+            min_amount = self._min_amount_in_base_units(market, limits)
             if reason is None and min_cost is not None and amount * price < float(min_cost):
                 reason = (f"Paper order notional {amount * price:.8f} is below "
                           f"market minimum {float(min_cost):.8f}")
-            elif reason is None and min_amount is not None and amount < float(min_amount):
+            elif reason is None and min_amount is not None and amount < min_amount:
                 reason = (f"Paper order amount {amount:.12g} is below "
-                          f"market minimum {float(min_amount):.12g}")
+                          f"market minimum {min_amount:.12g}")
         if reason is not None:
             self.order_id += 1
             order = {
@@ -779,9 +800,9 @@ class PaperExchange:
         market = metadata.get(symbol, {}) if isinstance(metadata, dict) else {}
         limits = market.get('limits', {}) if isinstance(market, dict) else {}
         min_cost = (limits.get('cost') or {}).get('min')
-        min_amount = (limits.get('amount') or {}).get('min')
+        min_amount = self._min_amount_in_base_units(market, limits)
         if ((min_cost is not None and filled_amount * price < float(min_cost)) or
-                (min_amount is not None and filled_amount < float(min_amount))):
+                (min_amount is not None and filled_amount < min_amount)):
             self.order_id += 1
             order = {
                 'id': f"paper_{self.order_id}", 'symbol': symbol, 'side': side,
