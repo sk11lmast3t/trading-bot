@@ -1,5 +1,6 @@
 """Deterministic multi-strategy / multi-timeframe signal arbitration for paper mode."""
 from dataclasses import dataclass
+import logging
 import math
 import re
 from pathlib import Path
@@ -14,6 +15,11 @@ from core.strategies import (
     KairiDisparityStrategy, MomentumScalperStrategy, MtfTrendPullbackStrategy,
     OrderbookStrategy, Signal, TradeSetup,
 )
+
+logger = logging.getLogger(__name__)
+
+# A feed problem is logged at most once per symbol/timeframe/reason in this window.
+DATA_WARNING_INTERVAL = pd.Timedelta(minutes=30)
 
 def _minutes_for_strategy(strategy_label, fallback):
     try:
@@ -246,6 +252,7 @@ class StrategyEngine:
         self.last_support = {}
         self.last_rejection_reason = {}
         self.last_skip_reasons = {}
+        self._data_warned_at = {}
 
     def evaluate(self, exchange, symbol, now=None):
         now = pd.Timestamp.now(tz="UTC").tz_localize(None) if now is None else pd.Timestamp(now)
@@ -266,14 +273,16 @@ class StrategyEngine:
             key = (symbol, timeframe)
             minutes = timeframe_minutes(timeframe)
             if not minutes:
-                self.last_support[key] = "unsupported timeframe format"
+                self.last_support[key] = self._warn_data_problem(
+                    symbol, timeframe, "unsupported timeframe format", now)
                 continue
             cached = self._cache.get(key)
             if cached and now < cached["refresh_at"]:
                 if self._frame_is_fresh(cached["frame"], timeframe, now):
                     data[timeframe] = cached["frame"]
                 else:
-                    self.last_support[key] = "stale last completed candle"
+                    self.last_support[key] = self._warn_data_problem(
+                        symbol, timeframe, "stale last completed candle", now, cached["frame"])
                 continue
             try:
                 raw = self._fetch_raw(exchange, symbol, timeframe, cached)
@@ -282,19 +291,24 @@ class StrategyEngine:
                         if self._frame_is_fresh(cached["frame"], timeframe, now):
                             data[timeframe] = cached["frame"]
                         else:
-                            self.last_support[key] = "stale last completed candle; refresh failed"
+                            self.last_support[key] = self._warn_data_problem(
+                                symbol, timeframe, "stale last completed candle; refresh failed",
+                                now, cached["frame"])
                     else:
-                        self.last_support[key] = "no candle data returned"
+                        self.last_support[key] = self._warn_data_problem(
+                            symbol, timeframe, "no candle data returned", now)
                     continue
                 if cached:
                     raw = pd.concat([cached["frame"], raw]).loc[lambda x: ~x.index.duplicated(keep="last")]
                     raw = raw.iloc[-max(800, 722 if timeframe == "5m" else 300):]
                 frame = completed_frame(raw, timeframe, now)
                 if frame is None:
-                    self.last_support[key] = "no completed candles available"
+                    self.last_support[key] = self._warn_data_problem(
+                        symbol, timeframe, "no completed candles available", now)
                     continue
                 if not self._frame_is_fresh(frame, timeframe, now):
-                    self.last_support[key] = "stale last completed candle"
+                    self.last_support[key] = self._warn_data_problem(
+                        symbol, timeframe, "stale last completed candle", now, frame)
                     continue
                 last = frame.index[-1]
                 if cached and cached["frame"].index[-1] == last:
@@ -311,7 +325,9 @@ class StrategyEngine:
                 self._cache[key] = {"frame": ready, "refresh_at": refresh_at}
                 data[timeframe] = ready
             except Exception as exc:  # one failed timeframe must not stop other evaluations
-                self.last_support[key] = f"fetch/evaluation data error: {type(exc).__name__}"
+                self.last_support[key] = self._warn_data_problem(
+                    symbol, timeframe, f"fetch/evaluation data error: {type(exc).__name__}",
+                    now, detail=str(exc)[:200])
 
         candidates = []
         evaluated_keys = []
@@ -453,6 +469,27 @@ class StrategyEngine:
                               frame.index[-1] + timeframe_delta(timeframe) * 2 + pd.Timedelta(seconds=2)),
         }
         return ready
+
+    def _warn_data_problem(self, symbol, timeframe, reason, now, frame=None, detail=""):
+        """Log a throttled warning so a broken data feed cannot look like a quiet market.
+
+        Returns ``reason`` unchanged so callers can store it in ``last_support``.
+        """
+        key = (symbol, timeframe, reason)
+        last = self._data_warned_at.get(key)
+        if last is not None and now - last < DATA_WARNING_INTERVAL:
+            return reason
+        self._data_warned_at[key] = now
+        extra = ""
+        if frame is not None and not frame.empty:
+            newest = pd.Timestamp(frame.index[-1])
+            age_hours = (now - newest) / pd.Timedelta(hours=1)
+            extra = f" (newest completed candle {newest:%Y-%m-%d %H:%M} UTC, {age_hours:.1f}h ago)"
+        if detail:
+            extra += f": {detail}"
+        logger.warning("[%s] %s candles unusable, no signal can be evaluated: %s%s",
+                       symbol, timeframe, reason, extra)
+        return reason
 
     @staticmethod
     def _frame_is_fresh(frame, timeframe, now):
