@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from types import SimpleNamespace
 from datetime import datetime
 import pandas as pd
 from rich.console import Console
@@ -114,6 +115,47 @@ def _completed_bars(frame, minutes, asof):
     asof = pd.Timestamp(asof)
     asof = asof.tz_localize("UTC") if asof.tzinfo is None else asof.tz_convert("UTC")
     return out.loc[out.index + pd.Timedelta(minutes=minutes) <= asof]
+
+
+def rr_position_pct(rr, rr_low, rr_high, pct_low, pct_high):
+    """Position size (fraction of equity) for an after-cost R:R.
+
+    Linear from ``pct_low`` at ``rr_low`` to ``pct_high`` at ``rr_high`` and clamped
+    outside that range. Returns None when ``rr`` is missing or not finite.
+    """
+    try:
+        rr = float(rr)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(rr):
+        return None
+    if rr <= rr_low:
+        return pct_low
+    if rr >= rr_high:
+        return pct_high
+    return pct_low + (rr - rr_low) / (rr_high - rr_low) * (pct_high - pct_low)
+
+
+def scale_size_by_rr(size, entry, rr, balance, open_notional, params):
+    """Trim a risk-based position ``size`` to the R:R target and the total-notional room.
+
+    ``size`` already respects the stop-risk budget. Returns ``(size, pct)``; the size
+    is 0.0 when R:R is unusable or the total-notional cap leaves no room.
+    """
+    pct = rr_position_pct(rr, params.rr_low, params.rr_high, params.min_pct, params.max_pct)
+    try:
+        balance, entry, size = float(balance), float(entry), float(size)
+    except (TypeError, ValueError):
+        return 0.0, pct
+    if pct is None or not all(math.isfinite(v) for v in (balance, entry, size, open_notional)):
+        return 0.0, pct
+    if balance <= 0 or entry <= 0 or size <= 0:
+        return 0.0, pct
+    room = balance * params.total_cap_pct - open_notional
+    capped = min(balance * pct, room)
+    if capped <= 0:
+        return 0.0, pct
+    return min(size, capped / entry), pct
 
 
 def _number_or_none(value):
@@ -675,6 +717,7 @@ class UnifiedCryptoBot:
             atr = df.get('atr', pd.Series([0])).iloc[-1] if 'atr' in df.columns else None
             adaptive_plan = None
             selected_leverage = 1.0
+            rr_note = ""
             if getattr(self.config.adaptive_leverage, "enabled", False):
                 strategy_name = setup.strategy_name or getattr(self.strategy, "name", "")
                 history = state.load_strategy_trades(
@@ -718,6 +761,24 @@ class UnifiedCryptoBot:
                 size = self.risk_manager.calculate_position_size(
                     self.risk_manager.current_balance, setup.entry_price, setup.stop_loss, atr
                 )
+                rr_sizing = getattr(self.config, "rr_sizing", None)
+                if rr_sizing is not None and size > 0:
+                    exposures = getattr(self.risk_manager, "symbol_exposure", None) or {}
+                    open_notional = sum(float(v) for v in exposures.values()
+                                        if isinstance(v, (int, float)) and math.isfinite(v))
+                    rr_value = decision.get("rr_after_costs")
+                    base_size = size
+                    size, rr_pct = scale_size_by_rr(
+                        size, setup.entry_price, rr_value,
+                        self.risk_manager.current_balance, open_notional, rr_sizing)
+                    if size <= 0:
+                        finish_decision("skipped:rr_sizing:no_rr" if rr_pct is None
+                                        else "skipped:rr_sizing:total_notional_cap")
+                        return
+                    rr_note = (f" | R:R sizing: rr {float(rr_value):.2f} -> target {rr_pct:.1%}"
+                               f", open notional ${open_notional:.2f}")
+                    if size < base_size:
+                        rr_note += f", risk-based size {base_size:.6f} trimmed to {size:.6f}"
             if size <= 0:
                 finish_decision("skipped:zero_size")
                 return
@@ -760,6 +821,7 @@ class UnifiedCryptoBot:
                 f" | Position cap: {max_position_pct:.1%} (${max_position_notional:.2f})"
                 f" | Est. stop risk: ${planned_stop_risk:.4f}"
                 f" | Leverage: {selected_leverage:.2f}x"
+                f"{rr_note}"
             )
 
             # 9. Order Placement with retry & slippage checks
@@ -2760,6 +2822,18 @@ def build_config_from_args(argv=None, environ=None):
                         help="Maximum position notional as a fraction of current equity")
     parser.add_argument("--max-open-positions", type=int,
                         help="Maximum simultaneous open positions")
+    parser.add_argument("--scale-size-by-rr", action="store_true",
+                        help="Opt in: size each position by its after-cost R:R (needs --min-rr-after-costs)")
+    parser.add_argument("--min-position-pct", type=float,
+                        help="With --scale-size-by-rr: position fraction at the low R:R (default 0.25)")
+    parser.add_argument("--max-position-pct", type=float,
+                        help="With --scale-size-by-rr: position fraction at the high R:R (default 0.40)")
+    parser.add_argument("--rr-size-low", type=float,
+                        help="With --scale-size-by-rr: R:R at which the minimum size applies (default 2.0)")
+    parser.add_argument("--rr-size-high", type=float,
+                        help="With --scale-size-by-rr: R:R at which the maximum size applies (default 4.0)")
+    parser.add_argument("--max-total-position-pct", type=float,
+                        help="With --scale-size-by-rr: cap on total open notional as a fraction of current equity (default 0.50)")
     parser.add_argument("--max-cycles", type=int,
                         help="Stop gracefully after this many trading cycles")
     parser.add_argument("--adaptive-leverage", action="store_true",
@@ -2979,6 +3053,52 @@ def build_config_from_args(argv=None, environ=None):
         cfg.risk.max_position_per_symbol_pct = pct
         cfg.risk.max_portfolio_heat_pct = pct
 
+    rr_flags = {
+        "--min-position-pct": args.min_position_pct,
+        "--max-position-pct": args.max_position_pct,
+        "--rr-size-low": args.rr_size_low,
+        "--rr-size-high": args.rr_size_high,
+        "--max-total-position-pct": args.max_total_position_pct,
+    }
+    if not args.scale_size_by_rr:
+        stray = [name for name, value in rr_flags.items() if value is not None]
+        if stray:
+            raise SystemExit(f"{', '.join(stray)} can only be used with --scale-size-by-rr.")
+    else:
+        if adaptive.enabled:
+            raise SystemExit("--scale-size-by-rr cannot be combined with --adaptive-leverage.")
+        if args.max_position_notional_pct is not None:
+            raise SystemExit("--scale-size-by-rr cannot be combined with --max-position-notional-pct.")
+        if not float(getattr(cfg, "min_rr_after_costs", 0.0)) > 0:
+            raise SystemExit("--scale-size-by-rr needs --min-rr-after-costs greater than zero.")
+        rr_params = SimpleNamespace(
+            min_pct=0.25 if args.min_position_pct is None else args.min_position_pct,
+            max_pct=0.40 if args.max_position_pct is None else args.max_position_pct,
+            rr_low=2.0 if args.rr_size_low is None else args.rr_size_low,
+            rr_high=4.0 if args.rr_size_high is None else args.rr_size_high,
+            total_cap_pct=0.50 if args.max_total_position_pct is None else args.max_total_position_pct,
+        )
+        values = (rr_params.min_pct, rr_params.max_pct, rr_params.rr_low,
+                  rr_params.rr_high, rr_params.total_cap_pct)
+        if not all(math.isfinite(v) for v in values):
+            raise SystemExit("R:R sizing values must be finite numbers.")
+        if not 0 < rr_params.min_pct <= rr_params.max_pct <= 1:
+            raise SystemExit("--min-position-pct and --max-position-pct must satisfy 0 < min <= max <= 1.")
+        if not 0 < rr_params.rr_low < rr_params.rr_high:
+            raise SystemExit("--rr-size-low and --rr-size-high must satisfy 0 < low < high.")
+        if not rr_params.min_pct <= rr_params.total_cap_pct <= 1:
+            raise SystemExit("--max-total-position-pct must be at least --min-position-pct and at most 1.")
+        if args.max_open_positions is not None and args.max_open_positions > 2:
+            raise SystemExit("--scale-size-by-rr allows at most two open positions.")
+        cfg.rr_sizing = rr_params
+        # Per-trade size is set by R:R; these caps only have to admit it. The total cap
+        # is the margin limit at 1x leverage (margin equals notional).
+        cfg.risk.max_position_size_pct = rr_params.max_pct
+        cfg.risk.max_position_per_symbol_pct = rr_params.max_pct
+        cfg.risk.max_portfolio_heat_pct = rr_params.total_cap_pct
+        cfg.risk.max_open_positions = min(cfg.risk.max_open_positions, 2)
+        cfg.scalping.max_positions = cfg.risk.max_open_positions
+
     if adaptive.enabled:
         if args.max_open_positions is not None and args.max_open_positions > 1:
             raise SystemExit("Adaptive/targeted paper sessions are limited to one simultaneous open position.")
@@ -3073,6 +3193,11 @@ def effective_config_summary(cfg):
         "MIN EXPECTED NET REWARD PCT": float(cfg.execution.minimum_expected_net_reward_pct) * 100.0,
         "MIN RR AFTER COSTS": float(getattr(cfg, "min_rr_after_costs", 0.0)),
         "MIN VOLUME RATIO": float(getattr(cfg, "min_volume_ratio", 0.0)),
+        "RR POSITION SIZING": (
+            "OFF" if getattr(cfg, "rr_sizing", None) is None else
+            f"{cfg.rr_sizing.min_pct:.0%} at R:R {cfg.rr_sizing.rr_low:g} to "
+            f"{cfg.rr_sizing.max_pct:.0%} at R:R {cfg.rr_sizing.rr_high:g}, "
+            f"total open notional cap {cfg.rr_sizing.total_cap_pct:.0%}"),
         "DAILY TRADE LIMIT": int(cfg.risk.daily_trade_limit),
         "COOLDOWN SECONDS": int(cfg.scalping.cooldown_seconds),
         "MAX DAILY LOSS PCT": float(cfg.risk.max_daily_loss_pct) * 100.0,
