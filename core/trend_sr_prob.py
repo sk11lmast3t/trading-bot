@@ -506,6 +506,12 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
                 "reasons_hybrid": "/".join(p[2] for p in parts_run),
                 "r_multiple_fixed": (ret_fix / (stop_frac + costs.round_trip)),
                 "r_multiple_hybrid": (ret_run / (stop_frac + costs.round_trip)),
+                # Price-level detail for per-trade logs (research reporting only).
+                "e5": int(e5), "k_fixed": int(k_fix), "k_hybrid": int(k_run),
+                "entry_ref_1h": float(entry_ref), "entry_open": float(o5[e5]),
+                "stop": float(stop), "target": float(target),
+                "parts_fixed": [(float(w), float(q), r) for w, q, r in parts_fix],
+                "parts_hybrid": [(float(w), float(q), r) for w, q, r in parts_run],
             })
     return samples, counts
 
