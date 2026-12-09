@@ -432,6 +432,12 @@ def get_strategy(config) -> BaseStrategy:
         if config.mode != "paper" or candidate not in registered:
             raise ValueError("Candidate strategies are registered for paper mode only")
         return load_candidate(candidate, config)[0]
+    if name == "trend_sr_prob":
+        # Paper research strategy. Imported lazily so no other run loads it.
+        if config.mode != "paper":
+            raise ValueError("trend_sr_prob is registered for paper mode only")
+        from core.trend_sr_live import TrendSrProbStrategy
+        return TrendSrProbStrategy(config)
     strategies = {
         "mtf_trend_pullback": MtfTrendPullbackStrategy,
         "ema_rsi_atr": EmaRsiAtrStrategy,
