@@ -19,6 +19,7 @@ always neutral here: analyze(df) has no symbol, and no whale data is wired in.
 from __future__ import annotations
 
 import json
+import logging
 import os
 
 import numpy as np
@@ -28,6 +29,8 @@ from core.strategies import BaseStrategy, Signal, TradeSetup
 from core.trend_sr_prob import (
     FEATURES, Costs, LogisticModel, NeutralWhaleFlow, Params, expected_value, generate_samples,
 )
+
+logger = logging.getLogger(__name__)
 
 MIN_5M_BARS = 6000                       # 500 hourly bars = the zone lookback
 DEFAULT_MODEL_PATH = os.path.join("models", "trend_sr_prob_model.json")
@@ -113,10 +116,17 @@ class TrendSrProbStrategy(BaseStrategy):
         self.model = load_model(model_path or DEFAULT_MODEL_PATH)
         self.last_reason = ""
         self.last_p = None
+        self._short_history_calls = 0
 
     def analyze(self, df: pd.DataFrame) -> TradeSetup:
         sample, why = latest_setup_sample(df, self.params, self.costs)
         self.last_reason, self.last_p = why, None
+        if why == "not_enough_bars":
+            if self._short_history_calls % 500 == 0:
+                logger.warning("trend_sr_prob: only %d candles, need %d; no signals until the "
+                               "exchange returns more history (is the fetch capped?)",
+                               len(df), MIN_5M_BARS)
+            self._short_history_calls += 1
         if sample is None:
             return TradeSetup(Signal.HOLD)
         p = float(self.model.predict(np.array(sample["features"], float))[0])

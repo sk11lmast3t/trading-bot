@@ -520,7 +520,14 @@ class PaperExchange:
         try:
             cap = _CANDLE_REQUEST_CAPS.get(getattr(ex, 'id', ''))
             if cap and limit > cap:
-                ohlcv = self._fetch_ohlcv_paged(ex, symbol, timeframe, limit, since, cap)
+                from core.candle_cache import CACHE_MIN_LIMIT, fetch_candles_cached
+                if since is None and limit >= CACHE_MIN_LIMIT:
+                    # Very long histories: fetch once, then only the newest candles.
+                    cache = self.__dict__.setdefault("_big_candle_cache", {})
+                    ohlcv = fetch_candles_cached(cache, ex, symbol, timeframe, limit, cap,
+                                                 self._fetch_ohlcv_paged)
+                else:
+                    ohlcv = self._fetch_ohlcv_paged(ex, symbol, timeframe, limit, since, cap)
             elif since is None:
                 ohlcv = ex.fetch_ohlcv(symbol, timeframe, limit=limit)
             else:
