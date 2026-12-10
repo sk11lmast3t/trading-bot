@@ -22,7 +22,8 @@ from datetime import datetime
 logger = logging.getLogger(__name__)
 
 # Exchanges whose public candle endpoint returns at most this many rows per request.
-_CANDLE_REQUEST_CAPS = {'kucoinfutures': 200}
+# KuCoin spot returns at most 1500 per request; paging by `since` verified live (6102 rows, 5 requests).
+_CANDLE_REQUEST_CAPS = {'kucoinfutures': 200, 'kucoin': 1500}
 
 
 class OrderState(Enum):
