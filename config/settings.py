@@ -151,6 +151,21 @@ class AdaptiveLeverageConfig:
 
 
 @dataclass
+class TrendSrSizingConfig:
+    """Opt-in paper sizing for trend_sr_prob (--trend-sr-sizing). Off by default."""
+    enabled: bool = False
+    p_min: float = 0.45
+    p_full: float = 0.75
+    base_risk: float = 0.0025
+    max_risk: float = 0.01
+    lev_min: float = 7.0
+    lev_max: float = 30.0
+    liquidation_buffer: float = 0.003
+    max_margin_allocation_pct: float = 0.50
+    max_gross_exposure_pct: float = 1.0
+
+
+@dataclass
 class ExecutionConfig:
     # Order retry
     max_order_retries: int = 3
@@ -209,6 +224,7 @@ class BotConfig:
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
     adaptive_leverage: AdaptiveLeverageConfig = field(default_factory=AdaptiveLeverageConfig)
+    trend_sr_sizing: TrendSrSizingConfig = field(default_factory=TrendSrSizingConfig)
     portfolio_profit_target_pct: float = 70.0
     portfolio_profit_target_enabled: bool = True
     paper_session_id: str | None = None

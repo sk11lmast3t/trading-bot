@@ -43,6 +43,7 @@ from core.risk_manager import (
 from core.fills import exit_fee_rate, stop_fill, stop_reference_fill, tp_fill
 from core import state
 from core.adaptive_leverage import build_paper_trade_plan, portfolio_snapshot
+from core.trend_sr_sizing import plan_entry as plan_trend_sr_entry
 from core.strategy_engine import (
     STRATEGIES, StrategyEngine, estimate_reward_cost,
     is_timeframe_compatible, resolve_selection, timeframe_minutes,
@@ -716,9 +717,30 @@ class UnifiedCryptoBot:
             # 7. Position Sizing
             atr = df.get('atr', pd.Series([0])).iloc[-1] if 'atr' in df.columns else None
             adaptive_plan = None
+            trend_plan = None
             selected_leverage = 1.0
             rr_note = ""
-            if getattr(self.config.adaptive_leverage, "enabled", False):
+            if (getattr(getattr(self.config, "trend_sr_sizing", None), "enabled", False)
+                    and self.config.mode == "paper"):
+                trend_plan = plan_trend_sr_entry(self.config, self.risk_manager, setup)
+                if not trend_plan.get("allowed"):
+                    finish_decision(f"skipped:trend_sr_sizing:{trend_plan.get('reason')}")
+                    return
+                size = trend_plan["quantity"]
+                selected_leverage = trend_plan["leverage"]
+                decision.update({
+                    "win_probability": trend_plan["p"],
+                    "expected_value_after_costs": trend_plan["ev"],
+                    "selected_leverage": selected_leverage,
+                    "account_equity": trend_plan["equity"],
+                    "required_margin": trend_plan["margin"],
+                    "planned_stop_loss_risk": trend_plan["planned_stop_risk"],
+                })
+                rr_note = (f" | trend_sr sizing: p {trend_plan['p']:.2f}, risk "
+                           f"{trend_plan['risk_frac']:.2%}, margin ${trend_plan['margin']:.2f}, "
+                           f"liquidation {trend_plan['liquidation_distance']:.2%} vs stop "
+                           f"{trend_plan['stop_frac']:.2%}")
+            elif getattr(self.config.adaptive_leverage, "enabled", False):
                 strategy_name = setup.strategy_name or getattr(self.strategy, "name", "")
                 history = state.load_strategy_trades(
                     strategy_name, self.config.adaptive_leverage.history_window,
@@ -920,7 +942,7 @@ class UnifiedCryptoBot:
                     return
             else:
                 order_params = {'price': setup.entry_price}
-                if adaptive_plan is not None:
+                if adaptive_plan is not None or trend_plan is not None:
                     order_params["leverage"] = selected_leverage
                 entry_order = self.exchange.create_market_order(symbol, side, size, order_params)
                 audit(symbol, side, size, setup.entry_price, getattr(entry_order,'id',None) or getattr(entry_order,'order_id',None) or (entry_order.get('id') if isinstance(entry_order,dict) else None))
@@ -1578,8 +1600,8 @@ class UnifiedCryptoBot:
                 # Stop and target checks run first. Liquidation is only a last
                 # resort if a bar crosses the maintenance threshold first.
                 if (self.config.mode == "paper" and
-                        getattr(getattr(self.config, "adaptive_leverage", None),
-                                "enabled", False)):
+                        (getattr(getattr(self.config, "adaptive_leverage", None),
+                                "enabled", False) or getattr(getattr(self.config, "trend_sr_sizing", None), "enabled", False))):
                     liquidation_price = getattr(self.exchange, "liquidation_price", lambda _s: None)(symbol)
                     if liquidation_price is not None:
                         liq_hit = (low <= liquidation_price if side == 'long'
@@ -2857,6 +2879,11 @@ def build_config_from_args(argv=None, environ=None):
     parser.add_argument("--slippage", type=float, default=0.0003,
                         help="Slippage as a fraction of notional (default: 0.0003)")
     parser.add_argument("--long-only", action="store_true", help="Skip SHORT signals")
+    parser.add_argument("--trend-sr-sizing", action="store_true",
+                        help="Paper only, opt-in, off by default: for --strategy trend_sr_prob size each "
+                             "entry by win probability (risk 0.25%%-1%%) with leverage 7x-30x capped so "
+                             "the stop stays inside the liquidation distance. Notional cap = "
+                             "--max-position-notional-pct (default 0.40 with this flag).")
     parser.add_argument("--capital", type=float,
                         help="Starting virtual capital (paper mode)")
     parser.add_argument("--exchange", help="Pin candle data to this CCXT exchange")
@@ -3041,6 +3068,24 @@ def build_config_from_args(argv=None, environ=None):
             not 0 < adaptive.reduce_drawdown_pct < adaptive.min_only_drawdown_pct < 1):
         raise SystemExit("Leverage drawdown thresholds must be finite, positive, and increasing.")
 
+    if args.trend_sr_sizing:
+        if requested_mode != "paper":
+            raise SystemExit("--trend-sr-sizing is available only in paper mode.")
+        if args.strategy != "trend_sr_prob":
+            raise SystemExit("--trend-sr-sizing requires --strategy trend_sr_prob.")
+        if cfg.market_type != "futures":
+            raise SystemExit("--trend-sr-sizing requires a futures exchange (kucoinfutures).")
+        if adaptive.enabled or args.scale_size_by_rr:
+            raise SystemExit("--trend-sr-sizing cannot be combined with --adaptive-leverage "
+                             "or --scale-size-by-rr.")
+        if cfg.execution.entry_mode != "market":
+            raise SystemExit("--trend-sr-sizing supports market entries only.")
+        cfg.trend_sr_sizing.enabled = True
+        if args.max_position_notional_pct is None:
+            for field_name in ("max_position_size_pct", "max_position_per_symbol_pct",
+                               "max_portfolio_heat_pct"):
+                setattr(cfg.risk, field_name, 0.40)
+
     if args.max_position_notional_pct is not None:
         pct = args.max_position_notional_pct
         upper = adaptive.max_gross_exposure_pct if adaptive.enabled else 1.0
@@ -3174,7 +3219,7 @@ def effective_config_summary(cfg):
         base = os.path.basename(path)
         if any(base.startswith(symbol.replace("/", "_")) for symbol in cfg.scalping.symbols):
             local_data.append(base)
-    return {
+    summary = {
         "MODE": cfg.mode,
         "EXCHANGE": cfg.exchange.name,
         "CAPITAL": float(cfg.scalping.initial_capital),
@@ -3229,6 +3274,17 @@ def effective_config_summary(cfg):
         "TARGET PORTFOLIO EQUITY": float(cfg.scalping.initial_capital * (1.0 + cfg.portfolio_profit_target_pct / 100.0))
             if cfg.portfolio_profit_target_enabled else None,
     }
+    if getattr(cfg.trend_sr_sizing, "enabled", False):
+        t = cfg.trend_sr_sizing
+        summary["TREND SR SIZING"] = {
+            "risk per trade": f"{t.base_risk:.2%} at p={t.p_min} to {t.max_risk:.2%} at p={t.p_full}",
+            "leverage": f"{t.lev_min:g}x to {t.lev_max:g}x by probability, capped per trade at "
+                        f"1/(stop + maintenance {cfg.adaptive_leverage.maintenance_margin_rate:.1%} "
+                        f"+ buffer {t.liquidation_buffer:.1%})",
+            "notional cap (% of equity)": float(cfg.risk.max_position_size_pct),
+            "max margin allocation": float(t.max_margin_allocation_pct),
+        }
+    return summary
 
 
 if __name__ == "__main__":
