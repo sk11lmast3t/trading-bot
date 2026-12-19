@@ -602,7 +602,10 @@ class PaperExchange:
 
     def set_leverage(self, symbol: str, leverage: int):
         adaptive = getattr(self.config, 'adaptive_leverage', None)
+        trend_sr = getattr(self.config, 'trend_sr_sizing', None)
         maximum = min(float(adaptive.max_leverage), 3.0) if adaptive and adaptive.enabled else 1.0
+        if trend_sr is not None and trend_sr.enabled and not (adaptive and adaptive.enabled):
+            maximum = float(trend_sr.lev_max)       # opt-in trend_sr_prob sizing only
         value = float(leverage)
         if not math.isfinite(value) or value < 1.0 or value > maximum:
             raise ValueError("Paper leverage is outside the configured safe range")
@@ -672,6 +675,8 @@ class PaperExchange:
             reason = f"Unsupported paper order side: {side}"
         adaptive = getattr(self.config, 'adaptive_leverage', None)
         adaptive_enabled = bool(adaptive and adaptive.enabled)
+        trend_sr = getattr(self.config, 'trend_sr_sizing', None)
+        trend_enabled = bool(trend_sr is not None and trend_sr.enabled and not adaptive_enabled)
         try:
             leverage = float(params.get(
                 'leverage', getattr(self, '_requested_leverage', {}).get(symbol, 1.0)))
@@ -687,13 +692,19 @@ class PaperExchange:
                 reason = "Adaptive leverage is disabled; paper mode requires exactly 1x leverage"
             elif not math.isfinite(leverage) or leverage < 1.0:
                 reason = "Paper leverage must be finite and at least 1x"
-            elif not adaptive_enabled and leverage != 1.0:
+            elif trend_enabled and not 1.0 <= leverage <= float(trend_sr.lev_max):
+                reason = "Paper leverage is outside the trend_sr_sizing range"
+            elif not adaptive_enabled and not trend_enabled and leverage != 1.0:
                 reason = "Adaptive leverage is disabled; paper orders require 1x"
             elif adaptive_enabled and leverage != 1.0 and not (
                     float(adaptive.min_leverage) <= leverage <= min(float(adaptive.max_leverage), 3.0)):
                 reason = "Paper leverage is outside the configured adaptive range"
             max_notional = self.balance * max_pct
-            if adaptive_enabled:
+            if adaptive_enabled or trend_enabled:
+                gross_pct = (min(float(adaptive.max_gross_exposure_pct), 1.50) if adaptive_enabled
+                             else float(trend_sr.max_gross_exposure_pct))
+                margin_pct = (min(float(adaptive.max_margin_allocation_pct), 0.50) if adaptive_enabled
+                              else min(float(trend_sr.max_margin_allocation_pct), 0.50))
                 current_gross = current_margin = unrealized = 0.0
                 for position in self.positions.values():
                     entry = float(position.get('entryPrice') or 0.0)
@@ -705,11 +716,9 @@ class PaperExchange:
                     unrealized += ((mark - entry) * contracts *
                                    (1.0 if position.get('side') == 'long' else -1.0))
                 equity = self.balance + unrealized
-                max_notional = min(max_notional,
-                                   max(0.0, equity * min(float(adaptive.max_gross_exposure_pct), 1.50)
-                                       - current_gross))
+                max_notional = min(max_notional, max(0.0, equity * gross_pct - current_gross))
                 required_margin = amount * price / leverage
-                margin_cap = equity * min(float(adaptive.max_margin_allocation_pct), 0.50)
+                margin_cap = equity * margin_pct
                 available_margin = max(0.0, min(equity - current_margin,
                                                 margin_cap - current_margin))
                 if required_margin > available_margin + 1e-9:
