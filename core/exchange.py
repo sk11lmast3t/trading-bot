@@ -1075,9 +1075,70 @@ class PaperExchange:
             return [o for o in self.orders.values() if o.get('symbol') == symbol]
         return list(self.orders.values())
 
+    def _futures_scan_candidates(self, tickers, exclude_set, min_volume):
+        """Linear USDT futures the paper engine could actually open, by 24h volume.
+
+        A symbol qualifies when it is an active linear USDT swap with at least
+        ``min_volume`` of 24h quote volume, is not excluded, and its minimum order
+        (``limits.amount.min`` x contractSize x last price, or ``limits.cost.min``
+        if larger) fits the engine's notional cap (equity x max_position_size_pct).
+        That is the same arithmetic ``create_market_order`` uses to reject entries.
+        """
+        metadata = getattr(self, '_market_metadata', None)
+        if not isinstance(metadata, dict) or not metadata:
+            logger.warning("Futures scan skipped: public market metadata is unavailable")
+            return []
+        excluded_bases = {s.split('/')[0] for s in exclude_set if '/' in s}
+        excluded_bases.update({'USDC', 'USDG', 'USDEX', 'TUSD', 'BUSD', 'FDUSD',
+                               'USDP', 'DAI', 'USD1', 'RLUSD', 'AEUR', 'EURI'})
+        try:
+            max_notional = (float(self.balance) *
+                            float(getattr(self.config.risk, 'max_position_size_pct', 1.0)))
+        except (TypeError, ValueError, AttributeError):
+            logger.warning("Futures scan skipped: cannot determine the notional cap")
+            return []
+        if not math.isfinite(max_notional) or max_notional <= 0:
+            return []
+        rows = []
+        for sym, t in tickers.items():
+            market = metadata.get(sym)
+            if not sym.endswith('/USDT:USDT') or not isinstance(market, dict):
+                continue
+            if not (market.get('swap') and market.get('linear')) or market.get('active') is False:
+                continue
+            if sym in exclude_set or sym.split('/')[0] in excluded_bases:
+                continue
+            try:
+                volume = float((t or {}).get('quoteVolume') or 0.0)
+                price = float((t or {}).get('last') or (t or {}).get('close') or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if (not math.isfinite(volume) or not math.isfinite(price)
+                    or price <= 0 or volume < min_volume):
+                continue
+            limits = market.get('limits') or {}
+            needed = 0.0
+            min_amount = self._min_amount_in_base_units(market, limits)
+            if min_amount is not None:
+                needed = min_amount * price
+            min_cost = (limits.get('cost') or {}).get('min')
+            if min_cost is not None:
+                needed = max(needed, float(min_cost))
+            if needed > max_notional + 1e-9:
+                continue
+            rows.append((sym, volume))
+        rows.sort(key=lambda x: x[1], reverse=True)
+        return rows
+
     def fetch_active_symbols(self, limit: int = 50, min_volume: float = 5_000_000.0,
                              exclude: Optional[List[str]] = None) -> List[str]:
-        """Fetch all active USDT pairs ranked by 24h trading volume for Paper trading."""
+        """Fetch active pairs ranked by 24h trading volume for Paper trading.
+
+        Spot (``BASE/USDT``) behaviour is unchanged. When the pinned exchange lists
+        linear USDT futures (``BASE/USDT:USDT``) they are scanned instead, filtered
+        to coins whose minimum order fits the notional cap, and there is no spot
+        fallback: an empty result means "keep the configured symbols".
+        """
         exclude_set = set(exclude or [
             'USDC/USDT', 'TUSD/USDT', 'BUSD/USDT', 'FDUSD/USDT', 'USDP/USDT',
             'EUR/USDT', 'USD1/USDT', 'DAI/USDT', 'USTC/USDT', 'RLUSD/USDT',
@@ -1090,9 +1151,19 @@ class PaperExchange:
             if ex not in tries:
                 tries.append(ex)
 
+        futures_seen = False
         for ex in tries:
             try:
                 tickers = ex.fetch_tickers()
+                if any(isinstance(s, str) and s.endswith('/USDT:USDT') for s in tickers):
+                    futures_seen = True
+                    rows = self._futures_scan_candidates(tickers, exclude_set, min_volume)
+                    symbols = [s[0] for s in rows[:limit]]
+                    if symbols:
+                        logger.info(f"Dynamically discovered {len(symbols)} futures coins from "
+                                    f"{getattr(ex, 'id', 'exchange')} ({len(rows)} eligible)")
+                        return symbols
+                    continue
                 valid = []
                 for sym, t in tickers.items():
                     if not sym.endswith('/USDT') or sym in exclude_set:
@@ -1109,5 +1180,8 @@ class PaperExchange:
                 logger.warning(f"Error fetching active symbols from {getattr(ex, 'id', 'exchange')}: {e}")
                 continue
 
+        if futures_seen:
+            logger.warning("Futures scan found no eligible coins; keeping the configured symbols")
+            return []
         return ['BTC/USDT', 'ETH/USDT', 'SOL/USDT']
 
