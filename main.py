@@ -44,6 +44,7 @@ from core.fills import exit_fee_rate, stop_fill, stop_reference_fill, tp_fill
 from core import state
 from core.adaptive_leverage import build_paper_trade_plan, portfolio_snapshot
 from core.trend_sr_sizing import plan_entry as plan_trend_sr_entry
+from core.trend_sr_early_exit import early_exit_due, estimate_net_pnl, stop_risk as early_exit_stop_risk
 from core.strategy_engine import (
     STRATEGIES, StrategyEngine, estimate_reward_cost,
     is_timeframe_compatible, resolve_selection, timeframe_minutes,
@@ -1612,6 +1613,38 @@ class UnifiedCryptoBot:
                                                  "Paper liquidation", reference_price=liquidation_price)
                             return
 
+            # 2b. Opt-in early profit exit (--trend-sr-early-exit-r): paper + trend_sr_prob only.
+            try:
+                early_r = _finite_float(getattr(getattr(self.config, "trend_sr_sizing", None),
+                                                "early_exit_r", 0.0)) or 0.0
+                if (self.config.mode == "paper" and early_r > 0
+                        and str(targets.get("strategy", "")).startswith("trend_sr_prob")):
+                    early_contracts = _positive_float(pos.get('contracts') or pos.get('quantity'))
+                    if early_contracts is not None:
+                        early_meta = getattr(self, "paper_trade_meta", {}).get(symbol, {})
+                        early_meta = early_meta if isinstance(early_meta, dict) else {}
+                        early_start = rm_pos.get('entry_time') or early_meta.get('entry_time')
+                        early_hold = (self._elapsed_minutes(early_start) or 0.0) if early_start else 0.0
+                        early_net = estimate_net_pnl(
+                            side, entry, price, early_contracts,
+                            entry_fee=early_meta.get("entry_fee"),
+                            entry_slippage=early_meta.get("entry_slippage"),
+                            exit_fee_rate=exit_fee_rate(self.config.backtest, "EARLY PROFIT EXIT"),
+                            exit_slippage_rate=getattr(self.config.backtest, "slippage", 0.0),
+                            funding_rate=getattr(self.config.backtest, "funding_rate", 0.0),
+                            hold_minutes=early_hold)
+                        journal = targets.get("journal_entry")
+                        planned = journal.get("planned_stop_loss_risk") if isinstance(journal, dict) else None
+                        early_risk = early_exit_stop_risk(entry, sl_price, early_contracts, planned)
+                        if early_exit_due(early_net, early_risk, early_r):
+                            logger.info("[%s] Early profit exit: net $%.4f >= %.2fR (R=$%.4f)",
+                                        symbol, early_net, early_r, early_risk)
+                            self._prepare_poll_close(symbol, pos, df, price)
+                            self._close_position(symbol, pos, price, "EARLY PROFIT EXIT")
+                            return
+            except Exception as e:
+                logger.error(f"Early profit exit check error for {symbol}: {e}")
+
             # 3. Trailing / breakeven (isolated so failure can't skip SL above)
             try:
                 trail_result = self.risk_manager.check_trailing_stop(symbol, price)
@@ -2884,6 +2917,11 @@ def build_config_from_args(argv=None, environ=None):
                              "entry by win probability (risk 0.25%%-1%%) with leverage 7x-30x capped so "
                              "the stop stays inside the liquidation distance. Notional cap = "
                              "--max-position-notional-pct (default 0.40 with this flag).")
+    parser.add_argument("--trend-sr-early-exit-r", type=float, default=None,
+                        help="Paper only, opt-in, off by default (needs --trend-sr-sizing): close a "
+                             "trend_sr_prob trade early once its net PnL after entry+exit fees, slippage "
+                             "and funding reaches this many R (R = planned stop risk). Stop, target and "
+                             "the --hold-minutes cap are unchanged. Example: 1.0")
     parser.add_argument("--capital", type=float,
                         help="Starting virtual capital (paper mode)")
     parser.add_argument("--exchange", help="Pin candle data to this CCXT exchange")
@@ -3067,6 +3105,13 @@ def build_config_from_args(argv=None, environ=None):
             not math.isfinite(adaptive.min_only_drawdown_pct) or
             not 0 < adaptive.reduce_drawdown_pct < adaptive.min_only_drawdown_pct < 1):
         raise SystemExit("Leverage drawdown thresholds must be finite, positive, and increasing.")
+
+    if args.trend_sr_early_exit_r is not None:
+        if not args.trend_sr_sizing:
+            raise SystemExit("--trend-sr-early-exit-r requires --trend-sr-sizing.")
+        if not (math.isfinite(args.trend_sr_early_exit_r) and 0 < args.trend_sr_early_exit_r <= 20):
+            raise SystemExit("--trend-sr-early-exit-r must be a number above 0 and at most 20.")
+        cfg.trend_sr_sizing.early_exit_r = float(args.trend_sr_early_exit_r)
 
     if args.trend_sr_sizing:
         if requested_mode != "paper":
@@ -3283,6 +3328,9 @@ def effective_config_summary(cfg):
                         f"+ buffer {t.liquidation_buffer:.1%})",
             "notional cap (% of equity)": float(cfg.risk.max_position_size_pct),
             "max margin allocation": float(t.max_margin_allocation_pct),
+            "early profit exit": (f"closes once net PnL after all costs >= {t.early_exit_r:g}R "
+                                  "(stop, target and --hold-minutes cap unchanged)"
+                                  if getattr(t, "early_exit_r", 0.0) > 0 else "off"),
         }
     return summary
 
