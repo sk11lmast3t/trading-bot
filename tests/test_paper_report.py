@@ -161,3 +161,30 @@ def test_bucket_status_groups_known_reasons():
     assert paper_report.bucket_status("skipped:cost:net_reward_0.1000%") == "net-reward (cost) filter"
     assert paper_report.bucket_status("entered") == "entered"
     assert paper_report.bucket_status("") == "(empty)"
+
+
+def test_strategy_filter_hides_other_strategies(tmp_path, monkeypatch):
+    db = make_db(tmp_path, monkeypatch)                    # every trade/position is ema_rsi_atr
+    state.record_trade(1.0, "NEAR/USDT:USDT", "Take profit", "2026-11-26T06:00:00", strategy="trend_sr_prob",
+                       notional=10.0, net_return=0.1, fees=0.0, slippage=0.0, funding_cost=0.0, gross_pnl=1.0)
+    path = tmp_path / "decisions.csv"
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=main.DECISION_FIELDS, restval="")
+        writer.writeheader()
+        writer.writerow({"ts": "2026-11-26T00:00:00", "symbol": "BTC/USDT", "strategy": "ema_rsi_atr",
+                         "timeframe": "15m", "status": "skipped:hold"})
+        writer.writerow({"ts": "2026-11-26T01:00:00", "symbol": "NEAR/USDT:USDT", "strategy": "trend_sr_prob",
+                         "timeframe": "1h", "status": "skipped:hold"})
+    text = run(tmp_path, "--db", str(db), "--decisions", str(path), "--strategy", "trend_sr_prob")
+    assert "Strategy filter: only 'trend_sr_prob'" in text
+    assert "Trades: 1  wins: 1  losses: 0" in text
+    assert "Rows: 1" in text
+    assert "SOL/USDT" not in text
+    unfiltered = run_again(tmp_path, db, path)
+    assert "Trades: 5" in unfiltered
+
+
+def run_again(tmp_path, db, decisions):
+    out = tmp_path / "report2.txt"
+    assert paper_report.main(["--out", str(out), "--db", str(db), "--decisions", str(decisions)]) == 0
+    return out.read_text(encoding="utf-8")

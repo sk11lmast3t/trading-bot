@@ -206,6 +206,11 @@ def build_report(args):
     db_path = args.db or (f"data/paper_sessions/paper_{args.session_id}.db" if args.session_id else None)
     rows, decisions_note = read_decisions(args.decisions, since, until)
     trades, positions, db_note = read_database(db_path, since, until)
+    strategy = getattr(args, "strategy", None)
+    if strategy:
+        rows = [r for r in rows if r.get("strategy") == strategy]
+        trades = [t for t in trades if t.get("strategy") == strategy]
+        positions = [p for p in positions if p.get("strategy") == strategy]
     lines = [
         "PAPER RUN REPORT (read-only)",
         f"Generated (UTC): {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}",
@@ -213,6 +218,8 @@ def build_report(args):
         f"Decisions file: {args.decisions}",
         f"Session database: {db_path or '(not given)'}",
     ]
+    if strategy:
+        lines.append(f"Strategy filter: only '{strategy}' rows, trades and open positions are shown")
     for note in (decisions_note, db_note):
         if note:
             lines.append(f"WARNING: {note}")
@@ -230,6 +237,7 @@ def main(argv=None):
     parser.add_argument("--session-id", help="Paper session id (uses data/paper_sessions/paper_<id>.db)")
     parser.add_argument("--db", help="Explicit session database path")
     parser.add_argument("--decisions", default="logs/decisions.csv")
+    parser.add_argument("--strategy", help="Show only rows, trades and open positions of this strategy (e.g. trend_sr_prob)")
     parser.add_argument("--out", help="Report file to create (default: paper_report_<UTC time>.txt); never overwritten")
     parser.add_argument("--near-miss-limit", type=int, default=30)
     args = parser.parse_args(argv)
