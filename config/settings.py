@@ -164,6 +164,8 @@ class TrendSrSizingConfig:
     max_margin_allocation_pct: float = 0.50
     max_gross_exposure_pct: float = 1.0
     early_exit_r: float = 0.0   # 0 = off; >0 closes early once net PnL after costs >= this many R
+    stagnation_hours: float = 0.0   # 0 = off; >0 closes a trade held this long that is still within +/- stagnation_band_r
+    stagnation_band_r: float = 0.25
 
 
 @dataclass
