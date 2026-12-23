@@ -43,3 +43,19 @@ def early_exit_due(net_pnl, risk, r_multiple):
     if risk <= 0 or r_multiple <= 0:
         return False
     return net_pnl >= r_multiple * risk
+
+
+def stagnation_due(net_pnl, risk, hold_minutes, hours, band_r):
+    """True when a trade held for at least ``hours`` is still stalled near its entry.
+
+    Stalled means net PnL after costs is within +/- band_r times one R. Trades that
+    are further in profit or further in loss are left to the target, the stop or the
+    early profit exit.
+    """
+    risk, hours, band_r = _finite(risk, 0.0), _finite(hours, 0.0), _finite(band_r, 0.0)
+    if risk <= 0 or hours <= 0 or band_r <= 0:
+        return False
+    if _finite(hold_minutes, 0.0) < hours * 60.0:
+        return False
+    net = _finite(net_pnl, float("nan"))
+    return math.isfinite(net) and abs(net) <= band_r * risk

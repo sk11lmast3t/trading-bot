@@ -44,7 +44,8 @@ from core.fills import exit_fee_rate, stop_fill, stop_reference_fill, tp_fill
 from core import state
 from core.adaptive_leverage import build_paper_trade_plan, portfolio_snapshot
 from core.trend_sr_sizing import plan_entry as plan_trend_sr_entry
-from core.trend_sr_early_exit import early_exit_due, estimate_net_pnl, stop_risk as early_exit_stop_risk
+from core.trend_sr_early_exit import (early_exit_due, estimate_net_pnl, stagnation_due,
+                                      stop_risk as early_exit_stop_risk)
 from core.strategy_engine import (
     STRATEGIES, StrategyEngine, estimate_reward_cost,
     is_timeframe_compatible, resolve_selection, timeframe_minutes,
@@ -1615,9 +1616,11 @@ class UnifiedCryptoBot:
 
             # 2b. Opt-in early profit exit (--trend-sr-early-exit-r): paper + trend_sr_prob only.
             try:
-                early_r = _finite_float(getattr(getattr(self.config, "trend_sr_sizing", None),
-                                                "early_exit_r", 0.0)) or 0.0
-                if (self.config.mode == "paper" and early_r > 0
+                sizing_cfg = getattr(self.config, "trend_sr_sizing", None)
+                early_r = _finite_float(getattr(sizing_cfg, "early_exit_r", 0.0)) or 0.0
+                stag_hours = _finite_float(getattr(sizing_cfg, "stagnation_hours", 0.0)) or 0.0
+                stag_band = _finite_float(getattr(sizing_cfg, "stagnation_band_r", 0.25)) or 0.0
+                if (self.config.mode == "paper" and (early_r > 0 or stag_hours > 0)
                         and str(targets.get("strategy", "")).startswith("trend_sr_prob")):
                     early_contracts = _positive_float(pos.get('contracts') or pos.get('quantity'))
                     if early_contracts is not None:
@@ -1636,11 +1639,18 @@ class UnifiedCryptoBot:
                         journal = targets.get("journal_entry")
                         planned = journal.get("planned_stop_loss_risk") if isinstance(journal, dict) else None
                         early_risk = early_exit_stop_risk(entry, sl_price, early_contracts, planned)
-                        if early_exit_due(early_net, early_risk, early_r):
+                        if early_r > 0 and early_exit_due(early_net, early_risk, early_r):
                             logger.info("[%s] Early profit exit: net $%.4f >= %.2fR (R=$%.4f)",
                                         symbol, early_net, early_r, early_risk)
                             self._prepare_poll_close(symbol, pos, df, price)
                             self._close_position(symbol, pos, price, "EARLY PROFIT EXIT")
+                            return
+                        if stag_hours > 0 and stagnation_due(early_net, early_risk, early_hold,
+                                                             stag_hours, stag_band):
+                            logger.info("[%s] Stagnation exit: held %.0f min, net $%.4f within +/-%.2fR "
+                                        "(R=$%.4f)", symbol, early_hold, early_net, stag_band, early_risk)
+                            self._prepare_poll_close(symbol, pos, df, price)
+                            self._close_position(symbol, pos, price, "STAGNATION EXIT")
                             return
             except Exception as e:
                 logger.error(f"Early profit exit check error for {symbol}: {e}")
@@ -2922,6 +2932,13 @@ def build_config_from_args(argv=None, environ=None):
                              "trend_sr_prob trade early once its net PnL after entry+exit fees, slippage "
                              "and funding reaches this many R (R = planned stop risk). Stop, target and "
                              "the --hold-minutes cap are unchanged. Example: 1.0")
+    parser.add_argument("--trend-sr-stagnation-hours", type=float, default=None,
+                        help="Paper only, opt-in, off by default (needs --trend-sr-sizing): close a "
+                             "trend_sr_prob trade held at least this many hours whose net PnL after all "
+                             "costs is still within +/- --trend-sr-stagnation-band-r R. Stop, target, "
+                             "early exit and the --hold-minutes cap are unchanged. Example: 48")
+    parser.add_argument("--trend-sr-stagnation-band-r", type=float, default=None,
+                        help="Band for --trend-sr-stagnation-hours, in R (default 0.25, must be in (0, 1)).")
     parser.add_argument("--capital", type=float,
                         help="Starting virtual capital (paper mode)")
     parser.add_argument("--exchange", help="Pin candle data to this CCXT exchange")
@@ -3112,6 +3129,18 @@ def build_config_from_args(argv=None, environ=None):
         if not (math.isfinite(args.trend_sr_early_exit_r) and 0 < args.trend_sr_early_exit_r <= 20):
             raise SystemExit("--trend-sr-early-exit-r must be a number above 0 and at most 20.")
         cfg.trend_sr_sizing.early_exit_r = float(args.trend_sr_early_exit_r)
+    if args.trend_sr_stagnation_hours is not None or args.trend_sr_stagnation_band_r is not None:
+        if not args.trend_sr_sizing:
+            raise SystemExit("--trend-sr-stagnation-hours/-band-r require --trend-sr-sizing.")
+        if args.trend_sr_stagnation_hours is None:
+            raise SystemExit("--trend-sr-stagnation-band-r needs --trend-sr-stagnation-hours.")
+        if not (math.isfinite(args.trend_sr_stagnation_hours) and 0 < args.trend_sr_stagnation_hours <= 8760):
+            raise SystemExit("--trend-sr-stagnation-hours must be above 0 and at most 8760.")
+        band = 0.25 if args.trend_sr_stagnation_band_r is None else args.trend_sr_stagnation_band_r
+        if not (math.isfinite(band) and 0 < band < 1):
+            raise SystemExit("--trend-sr-stagnation-band-r must be above 0 and below 1.")
+        cfg.trend_sr_sizing.stagnation_hours = float(args.trend_sr_stagnation_hours)
+        cfg.trend_sr_sizing.stagnation_band_r = float(band)
 
     if args.trend_sr_sizing:
         if requested_mode != "paper":
@@ -3331,6 +3360,9 @@ def effective_config_summary(cfg):
             "early profit exit": (f"closes once net PnL after all costs >= {t.early_exit_r:g}R "
                                   "(stop, target and --hold-minutes cap unchanged)"
                                   if getattr(t, "early_exit_r", 0.0) > 0 else "off"),
+            "stagnation exit": (f"closes a trade held >= {t.stagnation_hours:g}h whose net PnL after costs "
+                                f"is within +/-{t.stagnation_band_r:g}R"
+                                if getattr(t, "stagnation_hours", 0.0) > 0 else "off"),
         }
     return summary
 
