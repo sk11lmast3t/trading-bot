@@ -11,9 +11,9 @@ import sys
 from evolve.costs import learn_costs
 from core.fills import FILL_MODEL_VERSION
 from evolve.evaluate import (constraint_failures, evaluate_candidate, load_costs,
-                             validate_candidate_source)
+                             evaluation_identity_hash, validate_candidate_source)
 from evolve.gates import validation_verdict
-from evolve.ledger import append_entry, holdout_attempted, latest_candidate, read_entries
+from evolve.ledger import append_entry, holdout_attempted, latest_candidate, read_entries, reserve_holdout
 from evolve.propose import load_research_idea, propose_candidate
 from evolve.report import (DEFAULT_MAX_CANDIDATES, DEFAULT_TOKEN_BUDGET,
                            write_cycle)
@@ -50,9 +50,17 @@ def _row_settings(row):
 
 
 def _trial_count(entries, settings):
-    return sum(1 for row in entries
-               if row.get("event", "candidate") == "candidate"
-               and _row_settings(row) == settings)
+    # All attempted candidates contribute to selection, including prior settings.
+    return sum(1 for row in entries if row.get("event", "candidate") == "candidate")
+
+
+def _candidate_identity_context(params):
+    """Return generation constraints that define the candidate's evaluation."""
+    return {
+        "stop_pct": float(params.get("stop_pct", 0.02)),
+        "min_target_pct": float(params.get("min_target_pct", 0.05)),
+        "max_leverage": float(params.get("max_leverage", 1.0)),
+    }
 
 
 def cycle(max_candidates=DEFAULT_MAX_CANDIDATES, token_budget=DEFAULT_TOKEN_BUDGET,
@@ -105,8 +113,10 @@ def cycle(max_candidates=DEFAULT_MAX_CANDIDATES, token_budget=DEFAULT_TOKEN_BUDG
                "params": {"costs": costs, "long_only": settings["long_only"],
                           "stop_pct": stop_pct, "min_target_pct": min_target_pct,
                           "max_leverage": max_leverage, "hold_minutes": hold_minutes,
+                          "data_dir": os.path.abspath(data_dir),
                           "partitions": ["search", "validation"], **idea_params},
                "search": {}, "validation": {}}
+        identity_context = _candidate_identity_context(row["params"])
         try:
             path, used, _ = propose_candidate(name, llm_client=llm_client,
                                                token_budget=token_budget, already_spent=spent,
@@ -121,11 +131,17 @@ def cycle(max_candidates=DEFAULT_MAX_CANDIDATES, token_budget=DEFAULT_TOKEN_BUDG
             row["search"] = evaluate_candidate(name, "search", data_dir=data_dir, fees=costs,
                                                trials=trials, stress_factor=1.5,
                                                long_only=settings["long_only"],
-                                               timeout=eval_timeout, hold_minutes=hold_minutes)
+                                               timeout=eval_timeout, hold_minutes=hold_minutes,
+                                               identity_context=identity_context)
+            row["binding"] = row["search"]["binding"]
+            if row["binding"]["code_sha256"] != row["code_hash"]:
+                raise ValueError("Candidate changed before search evaluation")
             row["validation"] = evaluate_candidate(name, "validation", data_dir=data_dir, fees=costs,
                                                    trials=trials, stress_factor=1.5,
                                                    long_only=settings["long_only"],
-                                                   timeout=eval_timeout, hold_minutes=hold_minutes)
+                                                   timeout=eval_timeout, hold_minutes=hold_minutes,
+                                                   expected_binding=row["binding"],
+                                                   identity_context=identity_context)
             gate = validation_verdict(row["search"], row["validation"], trials)
             geometry_failures = []
             for partition in ("search", "validation"):
@@ -169,18 +185,37 @@ def holdout(name, data_dir="data", maker_fee=None, taker_fee=None,
         raise RuntimeError("Candidate must pass validation before its one holdout run")
     if candidate.get("fill_model_version", "legacy") != FILL_MODEL_VERSION:
         raise RuntimeError("Candidate validation used a different fill model; reevaluate it first")
+    if _row_settings(candidate) != settings:
+        raise RuntimeError("Holdout settings differ from candidate validation")
+    binding = candidate.get("binding")
+    if (not isinstance(binding, dict) or not binding.get("code_sha256")
+            or not binding.get("data_sha256") or not binding.get("evaluation_sha256")):
+        raise RuntimeError("Candidate lacks bound source and data identity; reevaluate it first")
     recorded_hold = float((candidate.get("params") or {}).get("hold_minutes", 30.0))
     if hold_minutes is not None and float(hold_minutes) != recorded_hold:
         raise RuntimeError(f"Holdout hold_minutes {hold_minutes} differs from the {recorded_hold} used in validation")
     hold_minutes = recorded_hold
-    append_entry({"event": "holdout_attempt", "name": name, **settings,
+    identity_context = _candidate_identity_context(candidate.get("params") or {})
+    expected_evaluation_hash = evaluation_identity_hash(
+        fees, hold_minutes, 1.5, settings["long_only"], identity_context)
+    if binding["evaluation_sha256"] != expected_evaluation_hash:
+        raise RuntimeError("Holdout evaluation settings differ from candidate validation")
+    reserve_holdout(name, {"event": "holdout_attempt", "name": name, **settings, "binding": binding,
                   "params": {"costs": fees, "long_only": settings["long_only"],
-                             "hold_minutes": hold_minutes}})
+                             "hold_minutes": hold_minutes}}, candidate)
     try:
         result = evaluate_candidate(name, "holdout", data_dir=data_dir,
                                     fees=fees, trials=max(1, _trial_count(read_entries(), settings)),
-                                    long_only=settings["long_only"], hold_minutes=hold_minutes)
+                                    long_only=settings["long_only"], hold_minutes=hold_minutes,
+                                    stress_factor=1.5, expected_binding=binding,
+                                    identity_context=identity_context)
+        verdict = validation_verdict(candidate.get("search", {}), result, max(1, _trial_count(read_entries(), settings)))
+        geometry = constraint_failures(result, float(candidate["params"]["stop_pct"]))
+        if geometry:
+            verdict["verdict"] = "failed"
+            verdict["reason_failed"].extend(geometry)
         append_entry({"event": "holdout_result", "name": name, **settings,
+                      "binding": binding, **verdict,
                       "params": {"costs": fees, "long_only": settings["long_only"],
                                  "hold_minutes": hold_minutes},
                       "result": result})
@@ -193,7 +228,7 @@ def holdout(name, data_dir="data", maker_fee=None, taker_fee=None,
         raise
 
 
-def promote(name):
+def promote(name, data_dir=None):
     name = _safe_name(name)
     candidate = latest_candidate(name)
     if not candidate or candidate.get("verdict") != "passed":
@@ -203,20 +238,40 @@ def promote(name):
     if not holdout_attempted(name):
         raise RuntimeError("Promotion refused: candidate has not had its single holdout run")
     outcomes = [r for r in read_entries() if r.get("name") == name and r.get("event") == "holdout_result"]
-    if not outcomes:
-        raise RuntimeError("Promotion refused: holdout run has no recorded result")
+    if (not outcomes or outcomes[-1].get("verdict") != "passed"
+            or not candidate.get("binding") or outcomes[-1].get("binding") != candidate["binding"]
+            or _row_settings(outcomes[-1]) != _row_settings(candidate)):
+        raise RuntimeError("Promotion refused: no passing bound holdout result")
+    from evolve.evaluate import candidate_path, validated_history_fingerprint
+    with open(candidate_path(name), encoding="utf-8") as stream:
+        current_hash = hashlib.sha256(stream.read().encode()).hexdigest()
+    if current_hash != candidate["binding"]["code_sha256"]:
+        raise RuntimeError("Promotion refused: candidate source changed")
+    selected_data_dir = data_dir or (candidate.get("params") or {}).get("data_dir") or "data"
+    if validated_history_fingerprint(selected_data_dir) != candidate["binding"].get("data_sha256"):
+        raise RuntimeError("Promotion refused: validated research history differs from holdout binding")
     os.makedirs("config", exist_ok=True)
     path = os.path.join("config", "paper_candidates.json")
-    try:
-        with open(path, encoding="utf-8") as stream:
-            registry = json.load(stream)
-    except FileNotFoundError:
-        registry = {"paper_only": []}
-    if name not in registry.setdefault("paper_only", []):
-        registry["paper_only"].append(name)
-    with open(path, "w", encoding="utf-8") as stream:
-        json.dump(registry, stream, indent=2)
-        stream.write("\n")
+    from core.feedback_outbox import _journal_lock
+    import tempfile
+    with _journal_lock(path):
+        try:
+            with open(path, encoding="utf-8") as stream:
+                registry = json.load(stream)
+        except FileNotFoundError:
+            registry = {"paper_only": []}
+        if name not in registry.setdefault("paper_only", []):
+            registry["paper_only"].append(name)
+        registry.setdefault("bindings", {})[name] = candidate["binding"]
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir="config",
+                                         prefix="paper_candidates_", suffix=".tmp",
+                                         delete=False) as stream:
+            json.dump(registry, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            temporary = stream.name
+        os.replace(temporary, path)
     print(f"Registered {name} for paper mode only. Run: python main.py --strategy candidate:{name}")
 
 
@@ -249,6 +304,8 @@ def main(argv=None):
     hold.add_argument("--long-only", action="store_true")
     prom = sub.add_parser("promote")
     prom.add_argument("name")
+    prom.add_argument("--data", default=None,
+                      help="Research data directory; defaults to the candidate's recorded directory")
     args = parser.parse_args(argv)
     if args.command == "cycle":
         cycle(args.max_candidates, args.token_budget, data_dir=args.data,
@@ -262,7 +319,7 @@ def main(argv=None):
                 taker_fee=args.taker_fee, slippage=args.slippage,
                 long_only=args.long_only)
     else:
-        promote(args.name)
+        promote(args.name, data_dir=args.data)
 
 
 if __name__ == "__main__":

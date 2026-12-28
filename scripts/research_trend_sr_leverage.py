@@ -25,8 +25,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.trend_sr_prob import (  # noqa: E402
     FEATURES, Costs, LogisticModel, Params, expected_value, generate_samples, run_portfolio,
+    linear_gross_return, non_target_expectation,
 )
-from evolve.splits import discover_splits, load_partition  # noqa: E402
+from core.replay_accounting import liquidation_distance
+from core.research_data import complete_samples, select_splits, validated_splits  # noqa: E402
+from evolve.splits import load_partition  # noqa: E402
 
 MARGINS = (60.0, 80.0)
 LEVERAGES = (10.0, 20.0, 30.0)
@@ -34,9 +37,8 @@ LEVERAGES = (10.0, 20.0, 30.0)
 
 def walk_forward(data, symbols, first_test_month, params, costs):
     """Same sample generation and monthly refits as research_trend_sr_prob.py."""
-    splits = discover_splits(data)
-    if symbols:
-        splits = {k: v for k, v in splits.items() if k in set(symbols)}
+    splits = validated_splits(data, aligned=True)
+    splits = select_splits(splits, symbols)
     if not splits:
         raise SystemExit("no symbols selected")
     months = next(iter(splits.values())).search
@@ -44,8 +46,10 @@ def walk_forward(data, symbols, first_test_month, params, costs):
     for sym, split in sorted(splits.items()):
         df = load_partition(split, "search", warmup_bars=6000)
         bars5[sym] = {k: df[k].to_numpy(float) for k in ("open", "high", "low", "close")}
+        bars5[sym]["frame"] = df[["close"]]
         samples, c = generate_samples(df, sym, params, costs,
                                       start=months[0][0], end=months[-1][1])
+        samples = complete_samples(samples, months[-1][1], params)
         pool += samples
         for k, v in c.items():
             counts[k] = counts.get(k, 0) + v
@@ -61,10 +65,13 @@ def walk_forward(data, symbols, first_test_month, params, costs):
             continue
         y = np.array([pool[i]["label"] for i in tr], float)
         model = LogisticModel().fit(X[tr], y, min_samples=params.min_train_samples)
+        non_target_r = non_target_expectation([pool[i] for i in tr])
+        if not model.fitted or non_target_r is None:
+            continue
         for i, p in zip(te, model.predict(X[te])):
             s = dict(pool[i])
             s["p"] = float(p)
-            s["ev"] = expected_value(float(p), s["net_rr"])
+            s["ev"] = expected_value(float(p), s["net_rr"], non_target_r)
             test.append(s)
     return test, bars5, counts, months, len(pool)
 
@@ -79,7 +86,7 @@ def trade_detail(t, variant, b, costs):
     for w, ref, reason in t[f"parts_{variant}"]:
         fill = ref if reason in ("TP", "STOP") else ref * (1 - side * costs.slippage)
         exit_px += w * fill
-        gross += w * ((fill / entry - 1.0) if side == 1 else (entry / fill - 1.0))
+        gross += w * linear_gross_return(side, entry, fill)
     hi = float(b["high"][e5:k + 1].max())
     lo = float(b["low"][e5:k + 1].min())
     mfe = (hi / entry - 1.0) if side == 1 else (1.0 - lo / entry)
@@ -88,13 +95,17 @@ def trade_detail(t, variant, b, costs):
             "sl": t["stop_frac"]}
 
 
-def liquidated(t, entry, b, lev, mmr):
+def liquidated(t, entry, b, lev, mmr, costs=Costs()):
     """Isolated-margin liquidation on the fixed-target path. The liquidation
-    price is entry * (1 -/+ (1/lev - mmr)). A stop that fills before the
+    price uses the isolated replay boundary with modeled costs. A stop before the
     liquidation price saves the trade; a gap or a stop beyond it does not. On
     the exit bar a non-stop exit that touched the level counts as liquidated."""
     side, e5, k = t["side"], t["e5"], t["k_fixed"]
-    liq = entry * (1 - side * (1.0 / lev - mmr))
+    distance = liquidation_distance(lev, mmr, side=side,
+        entry_cost_rate=costs.fee, exit_cost_rate=costs.fee + costs.slippage)
+    liq = entry * (1 - side * distance)
+    if liq <= 0:
+        return False
     for j in range(e5, k + 1):
         hit = b["low"][j] <= liq if side == 1 else b["high"][j] >= liq
         if not hit:
@@ -195,7 +206,7 @@ def scenario(trades, bars5, costs, lev, mmr, margin_fn, start=100.0):
             skipped += 1
             continue
         entry = t["entry_open"] * (1 + t["side"] * costs.slippage)
-        if liquidated(t, entry, bars5[t["symbol"]], lev, mmr):
+        if liquidated(t, entry, bars5[t["symbol"]], lev, mmr, costs):
             pnl = -margin - notional * costs.fee
             fees += notional * costs.fee
             liqs += 1
@@ -263,7 +274,9 @@ def main(argv=None):
         w(f"  {k}: {v}")
     w(f"  setups that passed geometry and R:R: {pool_n}")
     w(f"  out-of-sample setups evaluated by the model: {len(test)}")
-    results = {v: run_portfolio(test, v, params, costs) for v in ("fixed", "hybrid")}
+    results = {v: run_portfolio(test, v, params, costs,
+                               mark_frames={s: b["frame"] for s, b in bars5.items()})
+               for v in ("fixed", "hybrid")}
     rows = {v: log_rows(results[v]["trades"], v, bars5, costs) for v in results}
     for v in results:
         sk = sum(results[v]["skips"].values())

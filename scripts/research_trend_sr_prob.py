@@ -23,8 +23,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.trend_sr_prob import (  # noqa: E402
     FEATURES, Costs, LogisticModel, Params, expected_value, generate_samples, run_portfolio,
+    non_target_expectation,
 )
-from evolve.splits import discover_splits, load_partition  # noqa: E402
+from core.research_data import complete_samples, select_splits, validated_splits  # noqa: E402
+from evolve.splits import load_partition  # noqa: E402
 
 
 def _stats(returns):
@@ -87,18 +89,19 @@ def main(argv=None):
         raise SystemExit(f"Refusing to overwrite existing file: {args.out}")
 
     params, costs = Params(), Costs()
-    splits = discover_splits(args.data)
-    if args.symbols:
-        splits = {k: v for k, v in splits.items() if k in set(args.symbols)}
+    splits = validated_splits(args.data, aligned=True)
+    splits = select_splits(splits, args.symbols)
     if not splits:
         raise SystemExit("no symbols selected")
     months = next(iter(splits.values())).search
     t0 = time.time()
-    all_samples, counts_total = [], {}
+    all_samples, counts_total, mark_frames = [], {}, {}
     for sym, split in sorted(splits.items()):
         df = load_partition(split, "search", warmup_bars=6000)
+        mark_frames[sym] = df[["close"]]
         samples, counts = generate_samples(df, sym, params, costs,
                                            start=months[0][0], end=months[-1][1])
+        samples = complete_samples(samples, months[-1][1], params)
         all_samples += samples
         for k, v in counts.items():
             counts_total[k] = counts_total.get(k, 0) + v
@@ -115,11 +118,15 @@ def main(argv=None):
             continue
         y = np.array([all_samples[i]["label"] for i in tr], float)
         model = LogisticModel().fit(X_all[tr], y, min_samples=params.min_train_samples)
+        non_target_r = non_target_expectation([all_samples[i] for i in tr])
+        if not model.fitted or non_target_r is None:
+            fit_info.append((m_start.strftime("%Y-%m"), len(tr), False, model.base_rate, 0))
+            continue
         pred = model.predict(X_all[te])
         for i, p in zip(te, pred):
             s = dict(all_samples[i])
             s["p"] = float(p)
-            s["ev"] = expected_value(float(p), s["net_rr"])
+            s["ev"] = expected_value(float(p), s["net_rr"], non_target_r)
             s["base_rate"] = model.base_rate
             test_samples.append(s)
         fit_info.append((m_start.strftime("%Y-%m"), len(tr), model.fitted, model.base_rate, len(te)))
@@ -168,7 +175,7 @@ def main(argv=None):
         w("PORTFOLIO SIMULATION ($100, 1x, caps: risk<=1%/trade, 40% notional/position, 50% total, "
           "3 open, 3% daily-loss and 10% drawdown breakers)")
         for variant in ("fixed", "hybrid"):
-            res = run_portfolio(test_samples, variant, params, costs)
+            res = run_portfolio(test_samples, variant, params, costs, mark_frames=mark_frames)
             out += _portfolio_block(variant, res, 100.0, params)
             if variant == "hybrid":
                 hyb = res

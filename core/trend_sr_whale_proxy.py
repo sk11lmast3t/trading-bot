@@ -21,32 +21,16 @@ import numpy as np
 import pandas as pd
 
 from core.trend_sr_prob import WhaleFlow
+from core.whale_flow import VolumeShockWhaleProvider, volume_shock_scores
 
 
 def _score_series(df5: pd.DataFrame, baseline_hours: int, z_min: float, z_cap: float,
                   min_baseline: int) -> pd.Series:
-    idx = pd.DatetimeIndex(df5.index)
-    if idx.tz is not None:
-        idx = idx.tz_convert("UTC").tz_localize(None)
-    d = df5[["open", "close", "volume"]].astype(float).copy()
-    d.index = idx
-    d = d[~d.index.duplicated(keep="last")].sort_index()
-    grp = d.groupby(d.index.floor("1h"))
-    count = grp["volume"].count()
-    vol, first_open, last_close = grp["volume"].sum(), grp["open"].first(), grp["close"].last()
-    full = count == 12
-    vol, first_open, last_close = vol[full], first_open[full], last_close[full]
-    roll = vol.rolling(baseline_hours, min_periods=min_baseline)
-    mean, std = roll.mean().shift(1), roll.std().shift(1)
-    z = (vol - mean) / std.where(std > 0)
-    direction = np.sign(last_close / first_open - 1.0)
-    strength = ((z - z_min) / (z_cap - z_min)).clip(lower=0.0, upper=1.0)
-    score = (direction * strength).where(z.notna())
-    score.index = score.index + pd.Timedelta("1h")        # keyed by the hour's END time
-    return score
+    """Upstream helper backed by the shared complete-hour calculation."""
+    return volume_shock_scores(df5, baseline_hours, z_min, z_cap, min_baseline, dropna=False)
 
 
-class VolumeShockWhaleFlow(WhaleFlow):
+class VolumeShockWhaleFlow(WhaleFlow, VolumeShockWhaleProvider):
     def __init__(self, frames: dict, baseline_hours: int = 168, z_min: float = 2.0,
                  z_cap: float = 6.0, min_baseline: int = 48):
         if not (0 < z_min < z_cap):
@@ -55,10 +39,7 @@ class VolumeShockWhaleFlow(WhaleFlow):
                         for sym, df in frames.items()}
 
     def signal(self, symbol, ts):
-        series = self._scores.get(symbol)
-        if series is None:
+        try:
+            return self.signal_detail(symbol, ts).value
+        except (ValueError, TypeError):
             return None
-        value = series.get(pd.Timestamp(ts))
-        if value is None or not np.isfinite(value):
-            return None
-        return float(value)

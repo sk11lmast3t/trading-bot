@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import csv
 import glob
+import io
 import os
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 
 import pandas as pd
 
@@ -16,6 +18,7 @@ class DataSplit:
     search: tuple[tuple[pd.Timestamp, pd.Timestamp], ...]
     validation: tuple[tuple[pd.Timestamp, pd.Timestamp], ...]
     holdout: tuple[tuple[pd.Timestamp, pd.Timestamp], ...]
+    snapshot: bytes | None = field(default=None, repr=False, compare=False)
 
 
 def month_windows(index, test_months=1):
@@ -44,7 +47,9 @@ def _symbol(path):
 def _timestamps(path):
     # Read timestamps only to establish the calendar. OHLCV values in the
     # holdout are not loaded by discovery, cycle, or evaluation.
-    with open(path, newline="", encoding="utf-8") as stream:
+    source = (nullcontext(io.StringIO(path.decode("utf-8"))) if isinstance(path, bytes)
+              else open(path, newline="", encoding="utf-8"))
+    with source as stream:
         reader = csv.DictReader(stream)
         if "timestamp" not in (reader.fieldnames or []):
             raise ValueError(f"{path} must contain a timestamp column")
@@ -89,7 +94,7 @@ def load_partition(split: DataSplit, partition: str, warmup_bars=300):
         last = windows[-1][1]
     else:
         first, last = windows[0][0], windows[-1][1]
-    timestamps = _timestamps(split.path)
+    timestamps = _timestamps(split.snapshot if split.snapshot is not None else split.path)
     end_index = timestamps.searchsorted(first)
     start_index = max(0, end_index - int(warmup_bars))
     stop_index = timestamps.searchsorted(last)
@@ -101,7 +106,8 @@ def load_partition(split: DataSplit, partition: str, warmup_bars=300):
     # discovery above reads only the index column, never held-out price values.
     data_start, data_stop = start_index, max(start_index, stop_index)
     frame = pd.read_csv(
-        split.path, index_col="timestamp", parse_dates=True,
+        io.BytesIO(split.snapshot) if split.snapshot is not None else split.path,
+        index_col="timestamp", parse_dates=True,
         skiprows=lambda line: line != 0 and not (data_start < line <= data_stop),
         nrows=max(0, data_stop - data_start),
     ).sort_index()

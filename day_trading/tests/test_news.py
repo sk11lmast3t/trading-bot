@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
-from _load import FIX, load
+from day_trading.tests._load import FIX, load
 
 news = load("trader-news", "news")
 DIR = os.path.join(FIX, "trader-news")

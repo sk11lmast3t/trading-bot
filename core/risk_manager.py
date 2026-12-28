@@ -9,7 +9,7 @@ Enhancements:
 """
 import logging
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Tuple, Optional
 
 logger = logging.getLogger(__name__)
@@ -20,6 +20,11 @@ logger = logging.getLogger(__name__)
 RECOVERY_STOP_MARGIN = 0.001
 DEFAULT_RECOVERY_BAND_PCT = 0.25
 DEFAULT_MAX_STOP_DISTANCE_PCT = 0.25
+
+
+def _utcnow_naive() -> datetime:
+    """UTC wall time in the repository's existing naive-UTC format."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def finite_float(value) -> Optional[float]:
@@ -190,7 +195,7 @@ class RiskManager:
         self.pause_until = None
         self.trade_log: List[Dict] = []
         self._current_day = (self.clock().date() if clock is not None or getattr(config, "clock", None)
-                             else datetime.utcnow().date())
+                             else _utcnow_naive().date())
         # Portfolio heat: per-symbol notional exposure
         self.symbol_exposure: Dict[str, float] = {}
         self.open_positions: Dict[str, Dict] = {}
@@ -199,7 +204,7 @@ class RiskManager:
 
     def _check_daily_reset(self, now = None):
         if now is None:
-            now = datetime.utcnow()
+            now = _utcnow_naive()
         current_day = now.date() if hasattr(now, 'date') else now
         if self._current_day is None:
             self._current_day = current_day
@@ -326,6 +331,7 @@ class RiskManager:
             return
         pos['entry_price'] = valid_stop_price(pos.get('entry_price')) or value
         pos['mark_price'] = value
+        pos['mark_time'] = self.clock()
         high = valid_stop_price(pos.get('high_watermark')) or value
         low = valid_stop_price(pos.get('low_watermark')) or value
         pos['high_watermark'] = max(high, value)

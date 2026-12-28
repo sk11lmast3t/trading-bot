@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from io import StringIO
 
 from evolve.ledger import prompt_entries
-from evolve.splits import discover_splits
+from core.research_data import validated_splits
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,7 +47,7 @@ def llm_config(path=LLM_ENV_PATH, environ=None):
 
 def _search_months(data_dir=None):
     # Resolve the supplied path the same way evaluate_candidate resolves --data.
-    splits = discover_splits(data_dir if data_dir is not None else os.path.join(ROOT, "data"))
+    splits = validated_splits(data_dir if data_dir is not None else os.path.join(ROOT, "data"))
     month_sets = [{start.strftime("%Y-%m") for start, _ in split.search}
                   for split in splits.values()]
     # A shared baseline table aggregates symbols. Include only months that are
@@ -116,23 +116,17 @@ def _journal_summary(months, splits):
             filtered.append(row)
     if not filtered:
         return "No journal observations fall inside the SEARCH date range."
-    tmp = os.path.join(ROOT, "evolve", ".journal_search_context.csv")
     fields = list(filtered[0])
-    with open(tmp, "w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(filtered)
-    try:
-        from scripts.journal_report import report
-        captured = StringIO()
-        with redirect_stdout(captured):
-            report(tmp)
-        return captured.getvalue().strip()
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    stream = StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(filtered)
+    stream.seek(0)
+    from scripts.journal_report import report
+    captured = StringIO()
+    with redirect_stdout(captured):
+        report(stream)
+    return captured.getvalue().strip()
 
 
 MAX_IDEA_CHARS = 6000

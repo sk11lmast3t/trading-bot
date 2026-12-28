@@ -1,293 +1,304 @@
 # Unified Crypto Scalper
 
-Python framework for crypto strategy research, paper trading, historical evaluation, and controlled live exchange execution. The repository also bundles a separate Claude Code day-trading skills package under [`day_trading/`](day_trading/).
+Python software for cryptocurrency strategy research, historical simulation, and a paper-trading bot. The current research focus is `trend_sr_prob`, a five-minute strategy that combines daily direction, higher-timeframe trend and structure, support/resistance, price-event confirmation, and a fitted probability model.
 
-> **Risk notice:** Crypto trading can lose money. Backtests, sample datasets, paper simulations, and historical reports are not guarantees of future or live results. Start in paper mode, review costs and risk settings, and never trade funds you cannot afford to lose.
+## Current status
 
-This README describes the working tree as of **December 23, 2026**. Current snapshot facts:
+`trend_sr_prob` is opt-in and paper-only. The default strategy remains `ema_rsi_atr`. The project contains a live execution mode, but live trading has not been independently certified. Passing tests does not establish a trading edge or safety with real funds.
 
-- Paper mode is the default (`config/settings.py`: `mode = "paper"`).
-- The default strategy is `ema_rsi_atr`, default timeframe is `5m`, and default symbols are `BTC/USDT`, `ETH/USDT`, and `SOL/USDT`.
-- The evolution ledger (`evolve/ledger.jsonl`) contains 21 candidate records, all with verdict `failed`; the latest is `evolve_0021` (2026-12-04). No candidate has passed the frozen gates, and `config/paper_candidates.json` does not exist.
-- Historical report files in `reports/` and `reports_smoke/` are snapshots tied to earlier datasets, settings, and code versions; they are not current performance claims.
+Research histories and risk assumptions include KuCoin Futures data, but the runtime exchange setting defaults to CCXT `binance`; set the exchange explicitly if a different venue is intended. Paper mode can still request public market data. A private exchange key is not required for the usual paper workflow.
 
-## Repository layout
+## Features and implementation status
 
-The repository has two independent projects:
+| Status | Capabilities |
+|---|---|
+| Implemented | Existing EMA/RSI/ATR and other registered strategies; paper exchange; order and position management; stops, targets, trailing and breakeven logic; cost-aware backtester; coverage and HOLD diagnostics; local SQLite state; side-aware linear PnL and paper liquidation estimates. |
+| Partially implemented | `trend_sr_prob` completed-bar multi-timeframe context, support/resistance and 5m event/volume gates; disabled-by-default CoinLobster radar analytics; research splits and snapshot validation; Evolve candidate evaluation and promotion checks; local feedback outbox. Authenticated CoinLobster Free access and its response schema remain unverified. |
+| Experimental / research only | Probability-based strategy and sizing, candidate generation/evaluation, flow scoring from supplied observations, replay liquidation and portfolio accounting, adaptive leverage research. Experimental paths are not evidence of profitability. |
+| Not implemented as an operational integration | A configured KuCoin whale feed, blockchain wallet tracking, receiver-side feedback deduplication, exchange-exact liquidation, sealed holdout access, and an independently validated live strategy. |
+| Requires external provider or credentials | Private live orders require exchange credentials and explicit live confirmation. Optional LLM candidate generation requires an OpenAI-compatible endpoint and credentials. Public exchange data needs network access but not private credentials. |
 
-- **Project A - Unified Crypto Scalper** (this README): entry points `main.py`, `run_backtest.py`, `app_dashboard.py`; source in `config/`, `core/`, `evolve/`, `strategies/candidates/`, `scripts/`, `degen/`; runtime outputs in `runs/`, `reports/`, `data/`; reference data in `catalogs/`.
-- **Project B - Day Trader skills package**: `day_trading/`, `day-trader-tests/`, and `.claude/skills/`. It is separate from the crypto bot; see [`day_trading/README.md`](day_trading/README.md). It has its own `day_trading/LICENSE`; no license file exists at the repository root.
+## Strategy decision path
 
-```text
-.
-|-- main.py                         Paper/live CLI and bot orchestration
-|-- run_backtest.py                 Fixed older strategy comparison script (no CLI args)
-|-- app_dashboard.py                Streamlit dashboard (Binance US REST + optional GRU)
-|-- AGENTS.md                       Agent orientation / zero-memory walk-test notes
-|-- config/
-|   |-- settings.py                 Dataclass configuration defaults
-|   `-- measured_costs.json         Cost assumptions used by evolution/evaluation
-|-- core/
-|   |-- exchange.py                 CCXT live connector + PaperExchange simulator
-|   |-- strategies.py               Strategy implementations and get_strategy()
-|   |-- strategy_engine.py          Strategy registry, timeframe rules, cost/reward gates
-|   |-- indicators.py               Technical indicators
-|   |-- risk_manager.py             Risk limits, stops, trailing/breakeven/targets
-|   |-- fills.py                    Shared stop/target fill helpers
-|   |-- backtester.py               Bar-based backtester and DataDownloader
-|   |-- walk_forward.py             Walk-forward evaluation helpers
-|   |-- state.py                    SQLite position/state persistence
-|   |-- adaptive_leverage.py        Paper-only leverage planner
-|   |-- gru_predictor.py            Optional TensorFlow GRU predictor
-|   |-- ml_optimizer.py             ML optimization utilities
-|   `-- websocket_feed.py           Standalone Binance WebSocket feed prototype
-|-- evolve/
-|   |-- __main__.py                 `python -m evolve` cycle/holdout/promote CLI
-|   |-- propose.py                  LLM candidate proposer (OpenAI-compatible HTTP)
-|   |-- evaluate.py                 Candidate validation, cost loading, sandboxed eval
-|   |-- gates.py                    FROZEN validation verdict (do not modify)
-|   |-- splits.py                   FROZEN calendar-month data splits (do not modify)
-|   |-- costs.py                    Learns observed costs from journal CSV
-|   |-- report.py, ledger.py        Report writer and append-only ledger reader
-|   `-- ledger.jsonl                Append-only audit ledger (never rewrite)
-|-- strategies/candidates/          Candidate strategy files
-|-- scripts/
-|   |-- download_data.py            CCXT candle downloader (resumable)
-|   |-- generate_baseline_report.py Walk-forward/baseline report generator
-|   |-- parity_replay.py            main.py paper path vs backtester replay
-|   |-- paper_report.py             Read-only paper-session report
-|   |-- journal_report.py           Trade journal summary report
-|   `-- research_trend_sr_prob.py   Read-only research script (see Known gaps)
-|-- degen/                          Observation-only collector/store/report package
-|-- tests/                          Crypto-bot pytest suite (46 test files)
-|-- catalogs/
-|   |-- data_kucoin/                9 reference 5m KuCoin CSV samples
-|   |-- data_smoke/                 BTC/ETH smoke CSV samples
-|   `-- models/                     GRU model and scaler assets
-|-- runs/
-|   |-- logs/                       Generated bot/audit/decision logs
-|   `-- paper/sessions/             Paper session state JSON and SQLite DBs
-|-- data/                           Default downloads/state DBs (gitignored)
-|-- reports/                        Historical baseline/evolution/parity reports
-|-- reports_smoke/                  Smoke baseline report
-|-- shelves/parked/gen_08_v3/       Parked gen_08_v3 candidate + PARKED.md
-|-- archive/scratch/                Superseded root scratch files + migration note
-|-- scratchpad/replace.py           Small dev utility
-|-- day_trading/                    Bundled day-trading skills package (Project B)
-|-- day-trader-tests/               Tests/fixtures for the skills package
-|-- .claude/skills/                 Local copy of the 11 day-trading skills
-|-- requirements.txt
-`-- .env.example                    Credential/Telegram variable template
+The paper-only `trend_sr_prob` decision path is:
+
+1. `main.py` fetches candles, discards the current unfinished candle, calculates common indicators, and calls `TrendSrProbStrategy.analyze_for_symbol`.
+2. `core/trend_sr_live.py` checks the 5m history and asks `core/htf_context.py` for strict completed 1h, 4h, and 1d bars. Gaps, incomplete bars, invalid OHLCV, or stale input cause a HOLD.
+3. The strategy passes those validated higher-timeframe frames into `core/trend_sr_prob.py`. That module evaluates daily direction, 4h regime, 1h structure and zones, then looks for a completed 5m sweep/reclaim or breakout with a separate volume threshold. It does not append synthetic future candles or simulate future outcomes for this paper decision.
+4. A fitted model estimates target-first probability. The strategy applies probability and expected-value gates using an estimated non-target outcome. If data, model, probability, or expected value fails a gate, it returns HOLD with a diagnostic reason.
+5. For a candidate order, `main.py` checks a recent top-of-book price and stop/target geometry. A quoted price is a reference check, not a guaranteed fill; displayed size, queue position, latency, impact, and partial execution can differ.
+6. The standard paper execution and risk paths handle sizing, order simulation, stops, targets, accounting, and portfolio checks. `trend_sr_sizing` is separately opt-in.
+
+The default model feature for flow remains neutral unless a compatible model is explicitly trained. The optional runtime flow gate is not a default feed and does not make a volume proxy equivalent to observed whale trades.
+
+## Whale and market-flow information
+
+The code separates these kinds of information:
+
+- **Large executed trades:** trade records with exchange-reported side and size. A trade is an execution; it does not identify the trader or wallet behind it.
+- **Aggressor-side flow:** buy- versus sell-initiated executed notional over a defined time window. The provider must define how the exchange's trade-side field is interpreted.
+- **Order-book depth:** bid and ask quantity at a stated depth and timestamp. It is a changing snapshot, not a fill guarantee or a measure of executed demand.
+- **Open interest:** aggregate outstanding contract exposure. A change does not identify whether new positions are LONG or SHORT.
+- **Funding:** a periodic payment rate and timing. Funding can be contextual information; its sign alone is not a directional position signal.
+- **Blockchain transfers:** asset movement between addresses. A transfer does not prove an exchange deposit, a trade, or a LONG/SHORT position.
+
+`core.market_flow.MarketFlowProvider` scores supplied fresh execution and depth observations only when they meet its validation rules and agree directionally. `core.whale_flow.VolumeShockWhaleProvider` and `core.trend_sr_whale_proxy.VolumeShockWhaleFlow` are explicitly offline volume-shock proxies; they are not wallet tracking or verified whale trades. A volume spike alone is not a whale observation.
+
+KuCoin documents public Futures recent trade history (up to 100 records), public part order books (20 or 100 levels), funding-rate endpoints, and open-interest endpoints. The repository has no configured adapter that converts these endpoints into validated time-window flow observations, and it does not fetch blockchain transfers. Historical coverage and retention differ by endpoint; current public observations cannot reconstruct a long historical flow series. No universal large-trade dollar threshold is used: research thresholds are configurable and must be selected per contract, unit, period, and market. See the [KuCoin Futures trade history](https://www.kucoin.com/docs-new/rest/futures-trading/market-data/get-trade-history), [part order book](https://www.kucoin.com/docs-new/rest/futures-trading/market-data/get-part-orderbook), [current funding](https://www.kucoin.com/docs-new/v2/rest/ua/get-current-funding), and [open interest](https://www.kucoin.com/docs-new/v2/rest/ua/get-futures-open-interest) documentation.
+
+### Optional CoinLobster radar provider
+
+`core/coinlobster_provider.py` implements the read-only CoinLobster whale-radar endpoint through the existing `WhaleFlowProvider` interface. It is disabled by default and is only constructed for the paper-only `trend_sr_prob` strategy when `COINLOBSTER_ENABLED=true`. The provider reads radar analytics; it does not treat rows as individual trades, does not infer wallet identity, and does not turn transfers, funding, open interest, or order-book data into executed buy/sell flow.
+
+The only supported endpoint is `GET /whales/radar?window=4h` with Bearer authentication, or the separate keyless `GET /api/public/whale-radar?window=4h` when `COINLOBSTER_SOURCE=public` is explicitly selected. Authenticated radar is documented at 30 credits per request. The Free plan advertises 250 credits per month, refilled on the account billing date, with the whale feed one hour late and 12 hours of history. The keyless public endpoint is rate-limited by IP and hides some dollar amounts. It is not a substitute for historical event data. The initial `generatedAt` response was an integer with millisecond-sized epoch magnitude; the public docs do not specify its timestamp unit, so the parser accepts only that observed shape and rejects other timestamp forms. The authenticated Free-key response has not been observed in this workspace; an unexpected schema returns `malformed_response` and supplies no signal. No actual API key was available or requested. Consult the official [API reference](https://coinlobster.com/developers), [Free/Pro FAQ](https://coinlobster.com/faq), and [pricing](https://coinlobster.com/pricing) before changing endpoint, budget, or latency assumptions.
+
+Configure these values in `.env` or the process environment:
+
+```dotenv
+COINLOBSTER_ENABLED=false
+COINLOBSTER_SOURCE=api
+COINLOBSTER_API_KEY=
+COINLOBSTER_WINDOW=4h
+COINLOBSTER_CREDIT_CEILING=250
+COINLOBSTER_POLL_INTERVAL_SECONDS=3600
+COINLOBSTER_MAX_AGE_SECONDS=7200
+COINLOBSTER_BILLING_CYCLE_ID=
+COINLOBSTER_BUDGET_PATH=
 ```
 
-Local caches, virtual environments, `.env`, `evolve/.llm_env`, `.pytest_tmp*`, and `.codex-pytest-tmp/` are intentionally excluded from the map or git-tracked source.
+Set `COINLOBSTER_API_KEY` only in a local secret store or ignored `.env`; never put it in source, reports, command output, or test fixtures. If a key is exposed, revoke it in the CoinLobster account and create a replacement. `COINLOBSTER_SOURCE=public` sends no key and reserves zero credits. The authenticated radar path sends the key only as an HTTPS Bearer header and reserves the documented 30-credit request cost before sending. The local reservation ledger defaults under `%LOCALAPPDATA%\rea-coinlobster\credit-ledger.json` on Windows. It records endpoint, request time, status, and reserved credits without storing headers or response bodies. Timeouts and unknown outcomes remain reserved conservatively. `HTTP 402` permanently blocks that configured billing-cycle ID. The cycle ID is not auto-reset; update it manually only after confirming the account billing-date refill. The local ceiling can be lowered but cannot be raised above 250.
 
-## Install
+Requests use separate connect/read timeouts, at most two attempts for transient network, `429`, or `5xx` results, bounded exponential backoff, a 256 KiB body limit, JSON content-type/schema checks, and no redirects. `401`, `403`, and `402` are never retried. Identical global radar requests share a thread-safe in-memory cache using the configured polling interval. If the feature is enabled but credentials/data/coverage are missing or stale, the existing strategy flow gate returns HOLD. The provider does not write historical snapshots; replay cannot consume current responses as past data and rejects a snapshot generated after its decision time. The keyless response schema was observed once, but Free-key access, authenticated response shape, actual credit use, coverage, and latency have not been verified here. This integration does not establish a trading edge.
 
-Use Python 3.10 or newer (the code uses `X | None` type hints).
+Run provider tests offline with:
 
 ```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
+python -B -m pytest -q tests/test_coinlobster_provider.py
+```
+
+The tests use mocked HTTP responses. They make no CoinLobster calls and need no API key. To verify configuration without enabling trading, inspect the provider object under a test or use the test suite; no real API key or paid request is needed.
+
+## Risk and accounting
+
+- **Position sizing:** standard risk-manager sizing is active in the bot; adaptive leverage and `trend_sr_sizing` are opt-in paper features. The trend/SR plan uses stop distance, estimated costs, margin, exposure, and a modeled liquidation boundary.
+- **Leverage:** defaults are conservative in the general configuration. Opt-in paper sizing has its own min/max settings. These are model inputs, not venue guarantees.
+- **Stops and targets:** the bot supports protective stops and take-profits. Paper/replay OHLC logic uses a deterministic adverse-first policy for ambiguous touched exits; OHLC cannot prove the true intrabar order.
+- **Trailing stop and breakeven:** configured through the risk settings and handled by the bot’s position-management loop. Replay coverage depends on the selected replay mode.
+- **Fees, funding, and slippage:** backtests and paper accounting use configurable fractions and modeled fill rules. Funding may be disabled by default. Recorded costs are estimates unless based on actual fills.
+- **Open positions and drawdown:** mark-to-market and completed-bar checks are available in accounting/replay paths. Missing marks should block the affected research sizing path, but marks are not continuous tick-level risk. Final open positions and intrabar extremes remain simulation limitations.
+- **Liquidation:** D08 uses direction-aware linear-contract math and cost/funding assumptions. The estimate does not reproduce KuCoin’s maintenance tiers, contract rounding, mark/index behavior, exact funding settlement, liquidation fees, or execution engine. It is not an exchange liquidation quote.
+
+## Architecture map
+
+### `core/`
+
+- `exchange.py`: CCXT connector and paper exchange, public candle/order-book access, paper order simulation.
+- `strategies.py`, `strategy_engine.py`, `indicators.py`: strategy definitions, registry, timeframe/entry gates, shared indicators.
+- `trend_sr_prob.py`: strategy features, event/zone logic, linear PnL, trade outcome simulation, probability model, and research portfolio simulator.
+- `trend_sr_live.py`: paper-only model loading, strict input bridge, current setup, executable quote checks, and HOLD diagnostics.
+- `htf_context.py`: strict completed-candle 1h/4h/1d aggregation from 5m data; the `trend_sr_prob` paper path consumes its frames.
+- `trend_sr_sizing.py`, `replay_accounting.py`, `adaptive_leverage.py`: paper/research sizing, isolated liquidation estimates, funding, marks, and exposure calculations.
+- `fills.py`, `risk_manager.py`: shared stop/target fill helpers and bot risk/position management.
+- `data_coverage.py`, `research_data.py`, `research_provenance.py`: historical coverage, chronological windows, snapshots, and new research metadata.
+- `market_flow.py`, `whale_flow.py`, `coinlobster_provider.py`, `trend_sr_whale_proxy.py`: typed supplied market observations, optional disabled CoinLobster radar analytics, and explicitly labeled offline proxies; no default live feed.
+- `feedback_outbox.py`: local locked journal and ambiguous-delivery handling; no production sender is configured.
+- `hold_diagnostics.py`: offline summaries of recorded HOLD/skip outcomes.
+- `backtester.py`, `walk_forward.py`: generic exploratory frame/cache interfaces plus validated formal entry points.
+- `state.py`: SQLite persistence for bot positions, trades, and results.
+
+### `evolve/`
+
+Candidate proposal, source checks, frozen calendar splits and validation gates, worker-process evaluation, holdout ledger, and paper-only promotion registry. Candidate execution is screened and run in a separate network-disabled child process, but it is **not** an OS-level sandbox: the local user/process can still access local files. Search and validation inputs are partition-clipped, while complete local histories remain readable. Do not treat local holdout as sealed.
+
+Formal model evaluation, candidate evaluation, holdout, and promotion use coverage-validated research histories. Promotion rechecks that the validated history fingerprint still matches the candidate's bound holdout. The baseline and parity reports accept eligible raw-history windows for exploratory diagnostics; their output is explicitly labeled and is not formal validation or holdout evidence. Generic `Backtester.run`, `DataDownloader.load`, and walk-forward frame/cache methods are exploratory APIs; use their validated entry points for formal evidence.
+
+### `scripts/`
+
+Offline data coverage and HOLD reports; training and trend/SR research; paper-exit replay; parity/baseline/journal reports; and a history fetcher. `fetch_trend_sr_history.py` and the generic downloader can contact public exchange endpoints. Training, replay, coverage, and diagnostics use local files unless their command says otherwise.
+
+### `tests/`
+
+Crypto-bot unit, regression, accounting, strategy, replay, coverage, and Evolve tests.
+
+### `day_trading/` and `day-trader-tests/`
+
+A separate day-trading skills package and its older duplicate test tree. `day_trading/tests/` is the current package test tree. Both test trees remain discoverable; they are independent from crypto-bot functionality and are run as separate test items by root pytest.
+
+## Installation on Windows
+
+Python 3.10 or newer is required by the project syntax and dependencies. The active review environment used Python 3.14; that alone is not a support guarantee for every optional dependency.
+
+```powershell
+cd C:\path\to\phase5-review-322804d679
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-`requirements.txt` installs CCXT, pandas, NumPy, requests, python-dotenv, rich, scikit-learn, joblib, websockets, Streamlit, mplfinance, and TensorFlow (except on Apple Silicon macOS). The GRU predictor degrades to fallback mode if TensorFlow/scikit-learn are unavailable.
+Use an installed Python version compatible with the pinned/available TensorFlow wheel on your machine; TensorFlow is an optional dependency for the GRU path, not for the trend/SR research tests. `requirements.txt` also installs CCXT, pandas, NumPy, requests, python-dotenv, rich, scikit-learn, joblib, websockets, Streamlit, and mplfinance.
 
-Copy `.env.example` to `.env` only if you need private credentials or optional variables. `.env.example` documents:
+For local environment values, inspect `.env.example`. It contains placeholders for `API_KEY`, `API_SECRET`, `API_PASSPHRASE`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_CHAT_ID`; Telegram notifications are not implemented here. Do not put real credentials in source, test fixtures, reports, or command history. Paper trading does not require private keys.
 
-- `API_KEY`, `API_SECRET`, `API_PASSPHRASE` - exchange credentials (left empty for paper trading)
-- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` - optional placeholders; no Telegram notification code is implemented in the Python modules in this snapshot
+## Configuration
 
-Never read, log, or commit `.env` or `evolve/.llm_env`.
+Defaults are in `config/settings.py`. The main dataclasses and notable defaults are:
 
-## Run the bot
-
-Paper mode is the default and requires no private API credentials for simulated execution. `PaperExchange` still fetches public market data from the configured exchange.
-
-```powershell
-python main.py
-python main.py paper
-python main.py paper --symbols BTC/USDT ETH/USDT --strategy ema_rsi_atr
-python main.py paper --timeframes 5m 15m --min-timeframe-confirmations 1
-python main.py paper --paper-session-id demo-001 --max-cycles 5
-python main.py paper --fresh --paper-session-id demo-002
-python main.py paper --show-config
-```
-
-`--show-config` prints the resolved configuration as JSON without running the bot. `python main.py --help` shows the complete current option list.
-
-### Live-mode guardrails
-
-Live mode is explicit and requires both:
-
-```powershell
-$env:CONFIRM_LIVE = "YES"
-python main.py live
-```
-
-- The `live` positional argument (or `--mode live`) and environment variable `CONFIRM_LIVE=YES` are both required; otherwise the CLI exits.
-- `API_KEY` and `API_SECRET` must be present in configuration; missing credentials cause an exit.
-- `--fresh`, `--paper-session-id`, `--parity`, `--adaptive-leverage`, `--strategies`, `--timeframes`, `candidate:` strategies, and the listed paper-only risk/gate flags are rejected in live mode.
-- `core/exchange.py` defaults to CCXT `binance` with `options.defaultType = "future"`, and `ExchangeConfig.testnet` defaults to `True` (passed to CCXT as `sandbox=True`). Review the exchange, account permissions, and venue before any live use; live mode can place real orders.
-
-### Main CLI options (grouped)
-
-| Option group | Flags and defaults |
+| Group | Selected defaults |
 |---|---|
-| Mode | positional `paper`/`live` (default `paper`), `--mode {paper,live}`, `--demo` (forces paper), `--parity` (paper-only deterministic settings) |
-| Strategy/timeframe | `--strategy NAME`, `--strategies NAME...` or `all` (paper-only multi-strategy), `--timeframe TF`, `--timeframes TF...` or `all` (paper-only multi-timeframe), `--min-timeframe-confirmations 0..13` (default 0) |
-| Symbols/data | `--symbols SYM...` (space or comma separated), `--scan-all-coins`, `--exchange NAME` (CCXT exchange id, e.g. `binance`, `kucoinfutures`), `--orderbook-limit {20,100}` (default 20), `--capital AMOUNT` (paper starting capital), `--max-cycles N` |
-| Reward/cost gates | `--cost-safety-buffer-pct 0.02`, `--min-expected-net-reward-pct 0.02`, `--min-rr-after-costs 0.0` (paper-only gate; 0 = off), `--min-volume-ratio 0.0` (paper-only gate vs prior 20-bar volume; 0 = off) |
-| Paper risk gates | `--daily-trade-limit N`, `--cooldown-seconds N`, `--max-daily-loss-pct PCT`, `--max-drawdown-pct PCT` (all paper-only; percentage-point CLI values, converted to fractions internally) |
-| Paper sessions | `--paper-session-id ID` (1-64 `[A-Za-z0-9_-]`), `--fresh` (new session, no state restore; refuses an existing session ID) |
-| Portfolio target | `--portfolio-profit-target-pct 70`, `--disable-portfolio-profit-target` |
-| Sizing | `--max-position-notional-pct`, `--max-open-positions`, `--scale-size-by-rr`, `--min-position-pct 0.25`, `--max-position-pct 0.40`, `--rr-size-low 2.0`, `--rr-size-high 4.0`, `--max-total-position-pct 0.50` |
-| Adaptive leverage | `--adaptive-leverage` (paper-only; requires opt-in), `--min-leverage 1.0`, `--max-leverage 3.0`, `--max-margin-allocation-pct 0.50`, `--max-gross-exposure-pct`, `--min-oos-trades 100`, `--leverage-edge-small 0.02`, `--leverage-edge-moderate 0.05`, `--leverage-edge-strong 0.08`, `--leverage-edge-exceptional 0.12`, `--leverage-reduce-drawdown-pct 0.02`, `--leverage-min-only-drawdown-pct 0.04` |
-| Simulation | `--hold-minutes 30`, `--maker-fee 0.0002`, `--taker-fee 0.0005`, `--slippage 0.0003`, `--long-only` |
+| Exchange | `name="binance"`, `testnet=True`, `demo=False`, rate limit 1200; credentials empty unless environment values are supplied. |
+| Scalping | `BTC/USDT`, `ETH/USDT`, `SOL/USDT`; scan-all on; 5m timeframe; $1,000 initial capital; 1% nominal trade risk; one-times leverage. |
+| Strategy | `active_strategy="ema_rsi_atr"`; GRU filter off. |
+| Risk | 1% risk per trade; 3% daily loss; 5% drawdown; 5 consecutive losses; 3 open positions; 30-minute hold cap; trailing and breakeven enabled. |
+| Adaptive leverage | Disabled; 1x–3x when explicitly enabled; 100 minimum historical OOS trades. |
+| Trend/SR sizing | Disabled; 0.25% base risk, 1% max risk, 7x–30x requested leverage bounds, 0.3% liquidation buffer. Paper-only. |
+| Execution | Market entry default; maker-only default flag; max estimated slippage 0.3%; paper partial/rejection chances are simulation settings. |
+| Backtest | 0.04% maker, 0.06% taker, 0.05% slippage, zero funding by default. |
+| Bot mode | `paper` by default; `timeframes=["5m"]`; optional strategy/timeframe selections are in `BotConfig`. |
 
-Notes:
+Complete dataclass defaults are defined in `config/settings.py`; the fields omitted from the first table are listed here by group. Environment-backed credential fields are described by their variable name and empty fallback only; this README never prints runtime secret values.
 
-- `--scale-size-by-rr` requires `--min-rr-after-costs > 0` and cannot be combined with `--max-position-notional-pct`; it allows at most two open positions by default.
-- Paper sessions with the portfolio profit target (enabled by default) or adaptive leverage are limited to one simultaneous open position; `--max-open-positions` greater than 1 is rejected in those modes.
-- `--parity` disables paper trailing/breakeven, partial fills, and rejects, and uses deterministic `--hold-minutes`; `scripts/parity_replay.py` uses the same model.
-- Tiny orderbook limits other than 20 or 100 are not supported and are skipped with a warning, matching KuCoin Futures' public order-book depth.
+| Config group | Fields and defaults |
+|---|---|
+| `ExchangeConfig` | `name="binance"`; `api_key=API_KEY or ""`; `api_secret=API_SECRET or ""`; `testnet=True`; `demo=DEMO == "true"`; `rate_limit=1200`; `api_passphrase=API_PASSPHRASE or ""`. |
+| `ScalpingConfig` | `symbols=[BTC/USDT, ETH/USDT, SOL/USDT]`; `scan_all_coins=True`; `max_symbols_to_scan=10`; `min_24h_volume_usd=3000000`; `exclude_coins` is the stablecoin/fiat list in `settings.py`; `parallel_workers=10`; `timeframe="5m"`; `higher_timeframe="15m"`; `initial_capital=1000`; `risk_per_trade=.01`; `max_positions=5`; `leverage=1`; `take_profit_pct=.005`; `stop_loss_pct=.004`; `max_hold_cycles=720`; `trailing_stop=True`; `trailing_stop_pct=.003`; `use_grid=True`; `cooldown_seconds=10`. |
+| `StrategyConfig` | `active_strategy="ema_rsi_atr"`; EMA `8/21/55`; RSI period `14`, overbought `70`, oversold `30`, scalp bounds `65/35`; ATR period `14`, multiplier `1.5`, minimum threshold `.0005`; MACD `12/26/9`; Bollinger period `20`, std `2`; volume SMA `20`, multiplier `1.2`; order-book depth `20`, imbalance threshold `.6`; disparity period `25`, panic/stable/crash `-5/-3.5/-15`, TP `.04`, SL `.02`; laggard leader `BTC/USDT`, lookback `5`, leader surge `.015`, peer max move `.003`; GRU off, model/scaler paths under `models/`, lookback `20`. |
+| `RiskConfig` | risk `.01`; daily loss `.03`; drawdown `.05`; consecutive losses `5`; daily trades `500`; pause-after-loss streak `300`; max position `.10`, per-symbol `.15`, portfolio heat `.95`, open positions `3`; hold `30` minutes; reduce-on-loss `True`, factor `.5`; volatility sizing on, ATR sizing multiplier `2`; circuit breaker on, drawdown `.02`, window `15` minutes, error streak `5`; trailing on, activation `.0035`, distance `.002`; breakeven `.002`; round-trip cost `.0025`; recovery band `.25`; max stop distance `.25`. |
+| `AdaptiveLeverageConfig` | off; min/max `1/3`; margin allocation `.50`; gross exposure `1.50`; min OOS trades `100`; edge thresholds `.02/.05/.08/.12`; reduce/min-only drawdown `.02/.04`; maintenance `.01`; history window `500`; requested maximum unset. |
+| `TrendSrSizingConfig` | off; p-min/full `.45/.75`; base/max risk `.0025/.01`; leverage min/max `7/30`; liquidation buffer `.003`; margin allocation `.50`; gross cap `1.0`; early-exit R `0`; stagnation hours `0`; stagnation band `.25R`. |
+| `ExecutionConfig` | retries `3`; backoff `500–5000ms`; slippage model on, max `.003`, depth `10`; post-only and reduce-only stops on; TWAP off, `5` slices, `30s`; paper latency `50ms`, slippage `.0005`, partial fill `.1`, reject `.02`; entry mode `"market"`; maker cancel `30s`; cost buffer `.0002`; minimum expected net reward `.0002`. |
+| `BacktestConfig` | balance `1000`; maker/taker fee `.0004/.0006`; slippage `.0005`; funding `0`; maker penetration `.0001`; TP fee role `"taker"`. |
+| `BotConfig` | portfolio target `70%` and enabled; paper session ID unset; strategy names unset; timeframes `["5m"]`; exchange timeframes/warnings empty; minimum confirmations `0`; market type `"spot"`; market leverage evidence off; log level `"INFO"`; log file `"logs/bot.log"`; mode `"paper"`. |
 
-### Run state and persistence
+`python main.py paper --show-config` prints resolved configuration. It does not start the trading loop. CLI flags can override only a subset of these fields; inspect `python main.py --help` for the exact current overrides.
 
-- Logging handlers write to `runs/logs/bot.log` and `runs/logs/audit.log`.
-- `--paper-session-id` maps to `runs/paper/sessions/paper_<id>.db` and `runs/paper/sessions/paper_<id>.state.json`. Without a session ID, `core/state.py` uses `data/paper.db` in paper mode and `data/live.db` in live mode.
-- Paper session state can be resumed by omitting `--fresh`. Recovery checks fail closed (`entries_blocked`) if persisted state is inconsistent.
-- **Path caveat:** `main.py` still hard-codes the decision journal to `logs/decisions.csv` and writes run metadata to `logs/run_meta.json` at the repository root, while `scripts/paper_report.py` / `scripts/journal_report.py` default to `runs/logs/decisions.csv`, and `evolve/propose.py` looks for `logs/journal.csv` or `logs/decisions.csv`. Pass `--decisions logs/decisions.csv` (or the report script's positional path) to bridge this until paths are unified.
+## Running commands
 
-## Registered strategies
-
-The registry is `STRATEGIES` in `core/strategy_engine.py`; intended timeframes are explicitly whitelisted per strategy. Minimum bars are completed bars required before the strategy can emit a setup.
-
-| Strategy | Direction | Minimum bars | Supported timeframes | Notes |
-|---|---|---|---:|---|
-| `ema_rsi_atr` | long/short | 30 | 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h | Triple EMA + RSI + ATR trend following |
-| `momentum_scalper` | long/short | 30 | 1m, 3m, 5m, 15m, 30m | Bollinger Band mean reversion + MACD momentum |
-| `grid_scalper` | long/short | 30 | 1m, 3m, 5m, 15m, 30m, 1h | EMA-centered grid-style entries |
-| `orderbook_imbalance` | long/short | 20 | 1m, 3m, 5m, 15m | Requires OHLCV plus public order book |
-| `kairi_disparity` | long/short | 30 | 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h | 25-period moving-average disparity mean reversion |
-| `crypto_laggard` | long only | 20 | 5m, 15m, 30m, 1h, 2h, 4h | Requires peer OHLCV and BTC/USDT leader candles |
-| `combined` | long/short | 30 | 1m, 3m, 5m, 15m, 30m, 1h | Runs its four built-in constituent rules |
-| `mtf_trend_pullback` | long/short | 720 | 5m only | 5m pullback entry with completed 30m/1h trend context |
-
-Additional strategy behavior:
-
-- Strategies consume completed candles only; `StrategyEngine` drops the forming bar and caches OHLCV/indicator frames, choosing at most one setup per symbol.
-- `estimate_reward_cost` rejects targets on the wrong side of entry and targets whose expected net reward after round-trip fees, slippage, funding, safety buffer, and configured minimum does not fit.
-- `--strategy candidate:NAME` loads a paper-only candidate only if `NAME` is registered under `paper_only` in `config/paper_candidates.json`. That file is absent in this snapshot.
-- Candidate files present in `strategies/candidates/`: `evolve_0005`, `evolve_0006`, `evolve_0007`, `evolve_0009`, `evolve_0010`, `evolve_0013`, `evolve_0016`, `evolve_0018`, `evolve_0020`, `evolve_0021`, `gen_01`, `gen_02`, `gen_03`, `gen_05`, `gen_06`, `gen_07`, and `gen_08` (`.py` files). `gen_08_v3` is parked in `shelves/parked/gen_08_v3/` and is not on the active candidate path.
-
-## Exchanges, endpoints, and network connections
-
-| Component | Venue/endpoint | Details |
-|---|---|---|
-| Live connector (`core/exchange.py` `ExchangeConnector`) | CCXT class named by `config.exchange.name`, default `binance`; fallback `ccxt.binance` in connector | `enableRateLimit=True`, `options.defaultType='future'`; passes `apiKey`, `secret`, and `password` when `api_passphrase` is set (for passphrase venues such as KuCoin); sets CCXT `sandbox=True` whenever `ExchangeConfig.testnet` is true (default `True`). Supports OHLCV, order books (only limits 20 or 100), balances, positions, tickers, market orders/limit orders with retries and slippage checks, leverage, and cancel-all. |
-| Paper simulator (`core/exchange.py` `PaperExchange`) | Public CCXT exchange pinned to `config.exchange.name` (default `binance`) | No private keys or sandbox. Calls `load_markets()`, `fetch_ohlcv`, `fetch_order_book`, and `fetch_tickers` on the public exchange. Pins candle source; enforces KuCoin Futures' 200-candle request cap with forward pagination; orderbook limits 20/100; orderbook cache 5 seconds. Simulates latency, slippage, partial fills, rejects, and minimum contract-size rules. |
-| Symbol discovery | CCXT tickers via active exchange | Filters `/USDT` pairs, excludes stablecoin/fiat-like pairs configured in `settings.py` (plus `PEPE/USDT` in download defaults), ranks by 24h quote volume; falls back to `BTC/USDT`, `ETH/USDT`, `SOL/USDT` when empty/error. Config defaults `min_24h_volume_usd=3,000,000`; `ExchangeConnector.fetch_active_symbols` defaults to `5,000,000`. |
-| WebSocket prototype (`core/websocket_feed.py`) | Spot: `wss://stream.binance.com:9443/ws`; futures: `wss://fstream.binance.com/ws` | Standalone prototype only; not wired into `main.py`. The file defines `BinanceWebSocketFeed` twice (lines 182 and 257), and neither definition implements `connect()`/`disconnect()` called by `WebSocketManager.start_all/stop_all` or the example main. Treat it as unfinished. |
-| Dashboard (`app_dashboard.py`) | `https://api.binance.us/api/v3/klines?symbol=<SYM>&interval=<TF>&limit=<N>` | Hard-coded Binance US public REST endpoint. Symbols in the UI use no slash (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `AVAXUSDT`, `DOGEUSDT`); intervals `1m,3m,5m,15m,1h,4h,1d`; candle limit 100-500 (default 200). No API keys. Separate from the CCXT default exchange. |
-| Data downloader (`scripts/download_data.py`, `core/backtester.py` `DataDownloader`) | CCXT exchange selected by `--exchange` (default `binance`) or hard-coded `binance` in `run_backtest.py` | Public `fetch_ohlcv` calls with retries and rate-limit sleep; no private credentials needed for public candles. |
-| LLM proposer (`evolve/propose.py`) | OpenAI-compatible chat completions: `POST <LLM_BASE_URL>/chat/completions` (appends path if missing) | `LLM_API_KEY` is read only from `evolve/.llm_env`; `LLM_BASE_URL` and `LLM_MODEL` come from environment or `evolve/.llm_env`. Uses `urllib.request` with Bearer auth. Research idea files are treated as untrusted data in prompts. |
-| `degen/` | None | Observation-only package; `ApprovedSourceStub` raises `NotImplementedError` (no network adapter), `FakeSource` is in-memory for tests. No wallet, signing, or order interfaces. |
-| Telegram | None implemented | `.env.example` contains optional `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` variables, but no Python module references them in this snapshot. |
-
-## Backtesting, research, and reporting
-
-### Standalone scripts
+### Help and paper mode
 
 ```powershell
-python scripts/download_data.py --help
-python scripts/generate_baseline_report.py --help
-python scripts/parity_replay.py --help
-python scripts/paper_report.py --help
-python scripts/journal_report.py --help
-streamlit run app_dashboard.py
+python main.py --help
+python main.py paper --help
+python main.py paper --show-config
+python main.py paper --strategy ema_rsi_atr --symbols BTC/USDT ETH/USDT --max-cycles 5
+python main.py paper --strategy trend_sr_prob --symbols BTC/USDT --timeframe 5m --hold-minutes 4320 --max-cycles 5
 ```
 
-- **`scripts/download_data.py`** defaults: `--exchange binance`, `--timeframe 5m`, `--months 15`, `--top 12` by volume, `--exclude PEPE/USDT`, `--out data`, `--min-coverage 0.98`. Supports resuming existing CSVs, retries with exponential backoff, and drops the forming candle. Use `--symbols` for explicit pairs.
-- **`scripts/generate_baseline_report.py`** defaults: `--data data`, `--out reports`, strategies `grid_scalper ema_rsi_atr momentum_scalper kairi_disparity combined`, `--maker-fee 0.0002`, `--taker-fee 0.0005`, `--slippage 0.0003`, `--penetration 0.0001`, `--funding 0.0`, `--test-months 1`, `--bootstrap 2000`, `--seed 7`, `--jobs <cpu-1>`, `--save-trades` optional. It discovers fully covered months from CSV files and writes a dated Markdown report.
-- **`scripts/parity_replay.py`** requires `--csv`, `--symbol`, `--start`, and `--end`; defaults `--strategy mtf_trend_pullback`, `--hold-minutes 240`, `--maker-fee 0.0002`, `--taker-fee 0.0005`, `--slippage 0.0003`, `--scenario market`, `--capital 100`, `--out reports`. It replays `main.py` paper execution against the backtester using `ReplayClock` / `ReplayExchange` and a flat forming-candle sentinel.
-- **`scripts/paper_report.py`** reads a paper-session SQLite DB in read-only mode (`?mode=ro`), supports `--session-id` (defaults to `runs/paper/sessions/paper_<id>.db`), `--db`, `--decisions runs/logs/decisions.csv`, `--since`, `--until`, `--near-miss-limit 30`, and `--out` (refuses to overwrite).
-- **`scripts/journal_report.py`** takes an optional CSV path defaulting to `runs/logs/decisions.csv`.
-- **`run_backtest.py`** has no argument parser and runs a fixed comparison: symbols `BTC/USDT`, `ETH/USDT`, `SOL/USDT`; strategies `grid_scalper`, `ema_rsi_atr`, `momentum_scalper`, `combined`; `5m` data from `2026-09-29` to `2026-10-29` downloaded from Binance; `REAL_FEES` vs `ZERO_FEES` scenarios.
-- **`scripts/research_trend_sr_prob.py`** is a read-only search-partition research backtest with defaults including `--data data_kucoin` and optional output file; it imports `core.trend_sr_prob`, which is **missing from this checkout**, so it currently fails on import. `tests/test_trend_sr_prob.py` imports the same missing module.
+Paper mode may connect to public market-data endpoints. The selected exchange name is configurable. The trend/SR strategy requires a separately trained compatible model and sufficient recent 5m data; otherwise it fails closed or returns HOLD.
 
-### Results snapshot
+### Commands that can access an exchange
 
-`reports/` contains historical reports such as:
+- `python main.py paper ...` can fetch public market data and simulate orders.
+- `python main.py live ...` can submit real exchange orders when live confirmation and private credentials are configured. **Do not run this as a test command.** Live readiness is not certified.
+- `python scripts/fetch_trend_sr_history.py ...` and `python scripts/download_data.py ...` can fetch public historical data.
 
-- `baseline_kucoin_real.md` (and dated baseline reports): 9 symbols, 5-minute KuCoin data from 2025-08-12 to 2026-11-12 (131,637 bars per symbol for most), cost assumptions documented in the file. `mtf_trend_pullback` showed negative net expectancy in that snapshot; this is not evidence about other periods or settings.
-- `evolve_2026-12-04.md`: latest evolution cycle report; `evolve_0021` failed the validation gates (validation trades below 300, confidence interval not above zero, search expectancy not positive, etc.).
-- Dated parity reports (`parity_*.md` and mismatch CSVs) for BTC/USDT and ZEC/USDT.
-- `reports_smoke/baseline_smoke.md`: small smoke-workflow report snapshot.
+The live CLI has an explicit `CONFIRM_LIVE=YES` guard in addition to live mode. This guard is not a safety certification.
 
-`catalogs/data_kucoin/` holds 9 CSV reference files (`BNB`, `BTC`, `ETH`, `NEAR`, `SOL`, `TRX`, `UNI`, `XRP`, `ZEC` all `_USDT_5m.csv`); `catalogs/data_smoke/` holds BTC and ETH 5-minute samples; `catalogs/models/` holds `crypto_gru_model.h5` and `crypto_gru_model_scaler.pkl`. `data/` is the runtime download/DB directory and is gitignored.
-
-## Strategy evolution workflow
-
-The evolution flow is paper-only research. It proposes a small number of candidates, evaluates them on separate search/validation partitions with modeled costs and constraints, records outcomes in the append-only ledger, and allows one holdout run for a validated candidate. Promotion only registers a candidate in `config/paper_candidates.json` for **paper mode**; it is not a live-trading recommendation.
+### Local research and reports
 
 ```powershell
+python scripts/coverage_report.py --help
+python scripts/coverage_report.py --data data_kucoin
+python scripts/hold_funnel_report.py --help
+python scripts/hold_funnel_report.py --decisions logs/decisions.csv
+python scripts/train_trend_sr_prob.py --help
+python scripts/train_trend_sr_prob.py --data data_kucoin --out models/trend_sr_prob_experiment.json
+python scripts/research_trend_sr_prob.py --help
+python scripts/research_trend_sr_prob.py --data data_kucoin
+python scripts/research_trend_sr_leverage.py --help
+python scripts/replay_paper_exits.py --help
 python -m evolve --help
-python -m evolve cycle --help
-python -m evolve holdout --help
-python -m evolve promote --help
 ```
 
-Subcommands:
-
-- **`cycle`**: options `--max-candidates` (1-3, default 3), `--token-budget` (default 12000), `--data data`, `--maker-fee`, `--taker-fee`, `--slippage`, `--long-only`, `--stop-pct 0.02`, `--min-target-pct 0.05`, `--max-leverage 1.0`, `--eval-timeout 1800`, `--hold-minutes 30`, `--idea-file PATH`.
-- **`holdout NAME`**: options `--data data`, `--maker-fee`, `--taker-fee`, `--slippage`, `--long-only`; only one holdout attempt is recorded per candidate.
-- **`promote NAME`**: requires a `passed` verdict, matching fill-model version, a recorded holdout attempt and result; writes `config/paper_candidates.json` with `{"paper_only": [...]}`.
-
-Frozen guardrails (never modify):
-
-- `evolve/gates.py` - validation verdict rules.
-- `evolve/splits.py` - calendar-month partitions: search = first 10 fully covered calendar months, validation = months 11-12, holdout = final 2 months; symbols need at least 14 fully covered months.
-- `evolve/ledger.jsonl` - append-only audit ledger; never rewrite or trim.
-
-`evolve/evaluate.py` validates candidate source before loading; allowed imports are only `numpy`, `pandas`, and `core.indicators`; look-ahead/IO and unsafe calls are blocked; candidate evaluation runs in a network-disabled child process with a hard timeout. `evolve/costs.py` reads `runs/logs/journal.csv` by default and writes `config/measured_costs.json`; the current assumptions are maker 0.0002, taker 0.0005, slippage 0.0003, with no per-symbol overrides.
-
-LLM configuration (`evolve/propose.py`): `LLM_API_KEY` is read only from `evolve/.llm_env` (gitignored); `LLM_BASE_URL` and `LLM_MODEL` come from the process environment or that file. Keep credentials out of chat, logs, and commits. The proposer reads search-partition journal context only and does not expose holdout material.
-
-## Dashboard and degen
-
-- **Dashboard:** `streamlit run app_dashboard.py`. It fetches Binance US public klines, computes indicators (`Indicators.calculate_all`), shows price, 25-SMA disparity, RSI, ATR, and a simple chart, and optionally runs `GRUPredictor` (default paths under `catalogs/models/`). If TensorFlow/model files are unavailable, it shows a warning. The dashboard has no trading controls.
-- **Degen collector:** observation-only package with no CLI entry point. `Collector` takes an `EventSource` and `DegenStore`, records launch and trade events, and snapshots at 60s, 5m, 15m, 1h, 6h, and 24h horizons. `DegenStore` defaults to `data/degen.db`, uses SQLite with single-writer enforcement, and provides no delete API; `degen/report.py` renders descriptive reports and warns when cohorts have under 100 tokens. Use tests/examples under `tests/test_degen.py` for invocation patterns. There is no production network source and no order or wallet code.
-
-## Tests
-
-The crypto bot has 46 test files under `tests/` covering exchange behavior, candle request caps, contract-size minimums, strategy engine/timeframe logic, risk, exits and fills, restart recovery/reconciliation, paper/backtest parity, reporting, evolution, degen, live guardrails, and environment isolation. `tests/conftest.py` sets `PYTHON_DOTENV_DISABLED=1` and removes exchange credential/environment variables so tests do not inherit local secrets.
+Training refuses to overwrite an existing output and uses search data only. Prefer a fresh temporary output path for experiments:
 
 ```powershell
-python -m pytest tests
-python -m pytest day_trading/tests
-python -m pytest day-trader-tests
+$modelOut = Join-Path $env:TEMP ("trend-sr-model-" + [guid]::NewGuid().ToString("N") + ".json")
+python scripts/train_trend_sr_prob.py --data data_kucoin --out $modelOut
 ```
 
-Note: `tests/test_trend_sr_prob.py` currently fails collection because `core/trend_sr_prob.py` is not present in this checkout.
+Research and replay scripts validate their inputs and have output-path rules; read each `--help` and module docstring before running a command that writes reports or fetches data. The Evolve `cycle` can call a configured LLM endpoint; `holdout` reads the local holdout partition; `promote` writes the local paper candidate registry. None of these commands performs a production deployment.
 
-## Known gaps and caveats in this snapshot
+## Testing
 
-- **Legacy log paths:** as noted above, main writes decisions/run metadata under root `logs/`, while report/evolution defaults use `runs/logs/`. Files under `logs/` are gitignored.
-- **WebSocket feed is unfinished:** duplicate class definitions and missing `connect()`/`disconnect()` in `core/websocket_feed.py`; it is not integrated into the trading loop.
-- **Trend/S-R research module missing:** `scripts/research_trend_sr_prob.py` and `tests/test_trend_sr_prob.py` reference `core.trend_sr_prob`, absent here. Their default data path `data_kucoin` also predates the `catalogs/data_kucoin` layout.
-- **No promoted candidate:** `config/paper_candidates.json` is absent; `candidate:` strategies cannot be selected until a future candidate passes the frozen gates and holdout.
-- **Historical reports:** all files in `reports/` and `reports_smoke/` are dated snapshots from specific commits/datasets/fees; do not read them as current profitability evidence.
-- **GitHub/branch state:** local working tree includes untracked reference/runtime/restructure content (for example `AGENTS.md`, `catalogs/`, `runs/`, `shelves/`, `archive/`, and some candidates) that may not exist on every remote branch. Check `git status` and the target branch before relying on a path in automation.
+Pytest configuration now discovers the crypto suite and both day-trading test trees. Run commands from the repository root. Temporary directories should be unique and under `%TEMP%`:
 
-## Security and responsible use
+For an offline run, create a temporary bootstrap and guarded pytest runner outside the repository. This disables sockets and dotenv and redirects SQLite state before tests import the application:
 
-- Never commit `.env`, `evolve/.llm_env`, exchange credentials, LLM API keys, Telegram tokens, account identifiers, or private logs. Use least-privilege exchange keys and disable withdrawals.
-- Keep paper mode as the default while changing strategies, costs, or risk settings.
-- Include realistic fees, slippage, funding where relevant, exchange minimum-order constraints, and out-of-sample partitions in evaluations. Do not infer profitability, safety, or production readiness from sample data, historical reports, tests, or strategy names.
-- Treat live trading and leverage as high risk; check exchange rules and local requirements yourself. `testnet=True` (CCXT sandbox) is the configuration default, not a substitute for independently verifying live behavior.
+```powershell
+$offline = Join-Path $env:TEMP ("bot-offline-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $offline | Out-Null
+$env:BOT_TEST_DIR = $offline
+$env:PYTHON_DOTENV_DISABLED = "1"
+@'
+import os, socket
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+def denied(*args, **kwargs):
+    raise RuntimeError("network disabled for offline tests")
+socket.socket.connect = denied
+socket.socket.connect_ex = denied
+socket.create_connection = denied
+socket.getaddrinfo = denied
+import core.state
+core.state.set_database(os.path.join(os.environ["BOT_TEST_DIR"], "paper.db"))
+'@ | Set-Content -LiteralPath (Join-Path $offline "sitecustomize.py") -Encoding utf8
+$env:PYTHONPATH = "$offline;$PWD"
+$runner = Join-Path $offline "run_tests.py"
+@'
+import os, sys, pytest
+if __name__ == "__main__":
+    raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", "--basetemp",
+                                  os.environ["BOT_TEST_BASE"], "--tb=short", *sys.argv[1:]]))
+'@ | Set-Content -LiteralPath $runner -Encoding utf8
+$env:BOT_TEST_BASE = Join-Path $offline ([guid]::NewGuid().ToString("N"))
+python -B $runner .
+```
 
-## License
+Run the same command with a new `$env:BOT_TEST_BASE` and each of `tests`, `day_trading/tests`, and `day-trader-tests` to retain separate suite results. The root `.` run collects all configured suites. The runner guard prevents Windows multiprocessing tests from recursively starting another pytest run. No test command should use production credentials or live mode.
 
-No `LICENSE` file exists at the repository root, so the root crypto project has no declared open-source license in this snapshot. `day_trading/LICENSE` applies to the bundled day-trading package only and does not automatically license the rest of the repository.
+For the final source checks:
+
+```powershell
+python -B -m compileall -q core evolve scripts tests day_trading day-trader-tests main.py
+git diff --check
+```
+
+Focused regressions include `tests/test_d08_liquidation.py`, `tests/test_d09_linear_pnl.py`, `tests/test_trend_sr_live.py`, `tests/test_htf_context.py`, `tests/test_replay_accounting.py`, `tests/test_replay_accounting_integration.py`, `tests/test_feedback_outbox.py`, `tests/test_data_coverage.py`, and `tests/test_phase5_consumer_gates.py`.
+
+## Research integrity
+
+Formal training and selected research consumers use chronological calendar-month search, validation, and holdout partitions; validated consumers load snapshots, check coverage, and clip partition rows. Warmup rows precede the requested window. Search and validation callers do not receive holdout rows through `load_partition`.
+
+These are application-level controls, not a security boundary. The local process can read complete history files; generic frame/cache APIs remain exploratory and can be called without validated provenance. Candidate source checks run in a subprocess with a restricted environment, not a hermetic OS sandbox. Evolve's stage binding covers source and dataset hashes plus fees, slippage, hold duration, stress assumptions, direction filter, and candidate constraints. Candidate/data/config records are local files, not signed execution attestations. Never treat an exploratory result or a mutable ledger entry as sealed independent evidence.
+
+New model metadata records source/data hashes, parameters, costs, seed field, training window, and Python/NumPy/pandas versions. Historical reports do not have complete preserved data, model, trades, settings, or environment bundles, so their exact results cannot be reconstructed from this repository state. Future formal output should archive exact source/data/model/config/environment identity and trade-level outcomes.
+
+## Known limitations
+
+- No fresh independent out-of-sample study or side-specific calibration evidence establishes LONG/SHORT probability calibration, expected value, uncertainty, or profitability.
+- No production KuCoin public-trade/depth adapter supplies validated flow observations. Funding and open interest are context, not directional labels; wallet transfers are not position evidence.
+- Paper quote checks do not guarantee execution, size, queue priority, latency, impact, or partial-fill outcomes.
+- Liquidation, maintenance tiers, contract rounding, funding settlement, and stop/liquidation execution do not match a verified exchange engine contract.
+- OHLC cannot resolve intrabar event order or tick-level drawdown. Missing/stale marks restrict reliable risk conclusions.
+- Holdout is not sealed from the local user/process. Candidate code is not OS-sandboxed. Generic research frame/cache entry points are exploratory.
+- Evolve’s trial adjustment and day-block resampling do not remove all serial dependence, researcher selection, or unrecorded trials.
+- Feedback journal state is local. Ambiguous delivery is not retried automatically, but receiver-side idempotency and reconciliation are not provided; exactly-once delivery is not claimed.
+- Historical research results are not fully reproducible without archived source, data, model, configuration, environment, and trade records.
+- Pandas compatibility beyond the installed version and some optional dependency combinations are not covered by a version matrix.
+- Root test discovery now includes three suites; duplicated day-trading tests remain separate items. Keep each suite’s result distinct in reports.
+
+## Safety and project status
+
+This is research and paper-trading software, not proof of profitability. Live trading is not certified. Exchange-specific liquidation equivalence is not established. Real whale feeds are not available unless a provider is explicitly configured and its observations verified. Passing tests proves only the tested software behavior under those fixtures and settings; it does not prove strategy performance or safety with funds.
+
+| Area | Status |
+|---|---|
+| Phase 1 strategy and architecture | Partially complete; research logic exists, but probability evidence and flow integration remain incomplete. |
+| Phase 2 accounting, diagnostics, coverage, and feedback | Implemented locally with delivery and exchange limitations. |
+| Phase 3 independent corrections | Applied and locally tested; it does not establish whole-system readiness. |
+| Phase 4 research correctness | Improved; paper/replay assumptions and holdout access remain limited. |
+| Phase 5 consumer gates and reproducibility | Improved; generic exploratory APIs, local data access, and historical artifacts remain limitations. |
+| Integration readiness | Requires human review; full repository tests and final independent verification are required after changes. |
+| Production readiness | Not ready. |
+
+No Phase 6 work is included here.

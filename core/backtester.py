@@ -34,7 +34,7 @@ class DataDownloader:
             since = ohlcv[-1][0] + 1
         df = pd.DataFrame(all_ohlcv, columns=["timestamp","open","high","low","close","volume"])
         df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
-        df.set_index("timestamp", inplace=True)
+        df = df.set_index("timestamp")
         df = df[~df.index.duplicated(keep="first")]
         logger.info(f"Downloaded {len(df)} candles")
         return df
@@ -133,8 +133,14 @@ class Backtester:
         step = pd.Series(index).diff().dropna().median()
         return max(float(step.total_seconds()) / 60.0, 1e-9)
 
+    def run_validated(self, data_dir, symbol, start, end):
+        """Run a formal search-window backtest with validated history."""
+        from core.research_data import load_research_window
+        frame = load_research_window(data_dir, [symbol], start, end, search_only=True)[symbol]
+        return self.run(frame, symbol=symbol, trade_from=pd.Timestamp(start))
+
     def run(self, df, symbol="BTC/USDT", trade_from=None):
-        """Run over df. If trade_from is given, bars before it only warm up the
+        """Exploratory frame API. If trade_from is given, bars before it only warm up the
         indicators: no new trades are opened before that timestamp."""
         mode = getattr(self.config.execution, "entry_mode", "market")
         if mode not in VALID_ENTRY_MODES:

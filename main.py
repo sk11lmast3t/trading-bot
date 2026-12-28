@@ -53,27 +53,24 @@ from core.strategy_engine import (
 import ccxt
 
 console = Console()
-os.makedirs('logs', exist_ok=True)
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s [%(levelname)s] %(message)s',
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler('logs/bot.log')
-    ]
-)
 logger = logging.getLogger(__name__)
 
 # System-wide leverage ceiling. The CLI and core.adaptive_leverage both reject
 # anything above this, so restart recovery uses the same single constant.
 MAX_SAFE_LEVERAGE = 3.0
-os.makedirs('logs', exist_ok=True)
 audit_logger = logging.getLogger('audit')
 audit_logger.setLevel(logging.INFO)
-if not audit_logger.handlers:
-    ah = logging.FileHandler('logs/audit.log')
-    ah.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
-    audit_logger.addHandler(ah)
+
+
+def configure_logging():
+    """Initialize application logs only when explicitly starting the CLI."""
+    os.makedirs('logs', exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s',
+                        handlers=[logging.StreamHandler(), logging.FileHandler('logs/bot.log')])
+    if not audit_logger.handlers:
+        handler = logging.FileHandler('logs/audit.log')
+        handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+        audit_logger.addHandler(handler)
 def audit(symbol, side, qty, price, order_id, action='send'):
     audit_logger.info(f"{action} symbol={symbol} side={side} qty={qty} price={price} order_id={order_id}")
 
@@ -628,7 +625,22 @@ class UnifiedCryptoBot:
                 last_processed[symbol] = completed_bar
                 self.last_processed_bar = last_processed
                 df = Indicators.calculate_all(df, self.config)
-                setup = self.strategy.analyze(df)
+                analyze_for_symbol = (getattr(self.strategy, "analyze_for_symbol", None)
+                                      if callable(getattr(type(self.strategy), "analyze_for_symbol", None))
+                                      else None)
+                setup = (analyze_for_symbol(df, symbol) if callable(analyze_for_symbol)
+                         else self.strategy.analyze(df))
+            entry_error = None
+            if (self.config.mode == "paper" and getattr(setup, "strategy_name", "") == "trend_sr_prob"
+                    and setup.signal in (Signal.LONG, Signal.SHORT)):
+                from core.trend_sr_live import executable_entry
+                fetch_book = getattr(self.exchange, "fetch_orderbook", None)
+                book = fetch_book(symbol) if callable(fetch_book) else None
+                executable = executable_entry(setup, book)
+                if executable is None:
+                    entry_error = "quote_unavailable_or_gap_beyond_levels"
+                else:
+                    setup.entry_price = executable
             decision = {
                 "ts": completed_bar.isoformat(),
                 "symbol": symbol,
@@ -643,9 +655,16 @@ class UnifiedCryptoBot:
             if not strategy_engine:
                 decision.update(self._decision_context(symbol, completed_bar, df))
             decision["timeframe"] = selected_timeframe
+            if entry_error:
+                finish_decision(f"skipped:{entry_error}")
+                return
             if strategy_engine:
                 decision["strategy_skip_reasons"] = json.dumps(
                     strategy_engine.last_skip_reasons.get(symbol, {}), sort_keys=True)
+            elif getattr(type(self.strategy), "analyze_for_symbol", None) is not None:
+                reason = getattr(self.strategy, "last_reason", "")
+                if reason:
+                    decision["strategy_skip_reasons"] = json.dumps({self.strategy.name: reason})
             entry_reference = float(setup.entry_price or 0.0)
             decision["planned_sl_bps"] = (abs(entry_reference - float(setup.stop_loss)) / entry_reference * 10000.0
                                            if entry_reference else "")
@@ -1572,6 +1591,28 @@ class UnifiedCryptoBot:
                 else:
                     tp_execution_fill = tp_fill(side, tp_price, high, low)
                 hit_tp = tp_execution_fill is not None
+                liquidation_price = None
+                if (self.config.mode == "paper" and
+                        (getattr(getattr(self.config, "adaptive_leverage", None), "enabled", False)
+                         or getattr(getattr(self.config, "trend_sr_sizing", None), "enabled", False))):
+                    try:
+                        liquidation_price = self.exchange.liquidation_price(symbol)
+                    except (ValueError, TypeError, OverflowError) as exc:
+                        logger.error("[%s] Invalid paper liquidation estimate: %s", symbol, exc)
+                        self.entries_blocked = True
+                    if liquidation_price is not None:
+                        # OHLC does not reveal whether a stop or liquidation was
+                        # crossed first. Use the conservative liquidation-first
+                        # policy shared with replay_accounting.liquidation_breach.
+                        from core.replay_accounting import liquidation_breach
+                        breached, fill, _kind = liquidation_breach(
+                            bar_open, high, low, 1 if side == "long" else -1,
+                            liquidation_price)
+                        if breached:
+                            self._prepare_poll_close(symbol, pos, df, fill)
+                            self._close_position(symbol, pos, fill, "Paper liquidation",
+                                                 reference_price=fill)
+                            return
                 if hit_sl or hit_tp:
                     is_sl = hit_sl  # adverse-first when both levels lie inside the bar
                     level = sl_price if is_sl else tp_price
@@ -1598,21 +1639,6 @@ class UnifiedCryptoBot:
                         exit_slippage_rate=exit_slippage_rate,
                     )
                     return
-
-                # Stop and target checks run first. Liquidation is only a last
-                # resort if a bar crosses the maintenance threshold first.
-                if (self.config.mode == "paper" and
-                        (getattr(getattr(self.config, "adaptive_leverage", None),
-                                "enabled", False) or getattr(getattr(self.config, "trend_sr_sizing", None), "enabled", False))):
-                    liquidation_price = getattr(self.exchange, "liquidation_price", lambda _s: None)(symbol)
-                    if liquidation_price is not None:
-                        liq_hit = (low <= liquidation_price if side == 'long'
-                                   else high >= liquidation_price)
-                        if liq_hit:
-                            self._prepare_poll_close(symbol, pos, df, liquidation_price)
-                            self._close_position(symbol, pos, liquidation_price,
-                                                 "Paper liquidation", reference_price=liquidation_price)
-                            return
 
             # 2b. Opt-in early profit exit (--trend-sr-early-exit-r): paper + trend_sr_prob only.
             try:
@@ -3372,6 +3398,7 @@ if __name__ == "__main__":
     if config.show_config:
         print(json.dumps(effective_config_summary(config), indent=2))
     else:
+        configure_logging()
         bot = UnifiedCryptoBot(config)
         bot.run()
 

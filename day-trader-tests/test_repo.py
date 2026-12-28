@@ -3,7 +3,7 @@ import os
 import re
 import unittest
 
-from _load import ROOT
+from day_trading.tests._load import ROOT
 
 # v2, the day-trading pack: the eleven folders the reel's repo card shows
 SKILLS = ["trader-scanner", "trader-news", "trader-entry", "trader-exit", "trader-timemachine",

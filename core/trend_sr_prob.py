@@ -34,6 +34,7 @@ FEATURES = (
     "align_1h", "align_4h", "strength_align", "log_persist", "dist_atr",
     "stop_atr", "target_r", "cost_over_r", "broken", "whale",
 )
+STRATEGY_FEATURE_VERSION = "completed-context-entry-v2"
 
 
 # --------------------------------------------------------------------------
@@ -77,13 +78,30 @@ class Params:
     daily_loss_halt: float = 0.03
     drawdown_halt: float = 0.10
     min_train_samples: int = 150
+    min_confirmation_volume_ratio: float = 1.2
 
 
 # --------------------------------------------------------------------------
 # Bars and indicators
 # --------------------------------------------------------------------------
 def resample_ohlcv(df5: pd.DataFrame, rule: str) -> pd.DataFrame:
-    """Complete bars only (5m source). Index is the bar OPEN time."""
+    """Complete, unique UTC-grid bars only. Index is the bar OPEN time."""
+    if not isinstance(df5.index, pd.DatetimeIndex):
+        raise ValueError("5m candles require a datetime index")
+    df5 = df5.copy()
+    idx = df5.index
+    if idx.tz is not None:
+        idx = idx.tz_convert("UTC").tz_localize(None)
+    idx = idx.as_unit("ns")
+    if idx.hasnans or idx.has_duplicates or not idx.is_monotonic_increasing or (idx.asi8 % pd.Timedelta("5min").value != 0).any():
+        raise ValueError("Invalid or duplicate 5m candle grid")
+    df5.index = idx
+    cols = ["open", "high", "low", "close", "volume"]
+    values = df5[cols].to_numpy(dtype=float)
+    o, h, l, c, v = (values[:, k] for k in range(5))
+    if (not np.isfinite(values).all() or (values[:, :4] <= 0).any() or (v < 0).any()
+            or (h < np.maximum(o, c)).any() or (l > np.minimum(o, c)).any()):
+        raise ValueError("Invalid OHLCV candles")
     r = df5.resample(rule, label="left", closed="left")
     out = r.agg({"open": "first", "high": "max", "low": "min",
                  "close": "last", "volume": "sum"})
@@ -161,17 +179,21 @@ def _pivots(high: np.ndarray, low: np.ndarray, k: int):
 
 
 def cluster_levels(prices, weights, last_idx, tol, pad):
-    """Chain-merge sorted levels whose gap is <= tol into zones."""
+    """Bound zone width and count temporally independent retests."""
     if len(prices) == 0:
         return []
     order = np.argsort(prices)
     p, w, li = prices[order], weights[order], last_idx[order]
     zones, start = [], 0
     for j in range(1, len(p) + 1):
-        if j == len(p) or p[j] - p[j - 1] > tol:
+        if j == len(p) or p[j] - p[start] > tol:
             seg = p[start:j]
+            retests = []
+            for index in sorted(set(int(v) for v in li[start:j])):
+                if not retests or index - retests[-1] >= 3:
+                    retests.append(index)
             zones.append(Zone(float(seg.min() - pad), float(seg.max() + pad),
-                              float(seg.mean()), float(w[start:j].sum()),
+                              float(seg.mean()), float(len(retests)),
                               int(li[start:j].max())))
             start = j
     return zones
@@ -254,9 +276,15 @@ class LogisticModel:
 # --------------------------------------------------------------------------
 # Sizing with hard caps
 # --------------------------------------------------------------------------
-def expected_value(p: float, net_rr: float) -> float:
-    """EV in units of risk: p * net_rr - (1 - p) * 1."""
-    return p * net_rr - (1.0 - p)
+def expected_value(p: float, net_rr: float, non_target_r: float = -1.0) -> float:
+    """Expected R using target-first probability and conditional non-target R."""
+    return p * net_rr + (1.0 - p) * non_target_r
+
+
+def non_target_expectation(samples):
+    """Estimate the mean realized R of non-target outcomes on training data only."""
+    values = [float(s["r_multiple_fixed"]) for s in samples if not s["label"]]
+    return float(np.mean(values)) if values and np.isfinite(values).all() else None
 
 
 def size_position(equity, p, ev, stop_frac, cost_rt, params: Params = Params(),
@@ -281,6 +309,11 @@ def _entry_fill(side, ref, costs):
     return ref * (1 + costs.slippage) if side == 1 else ref * (1 - costs.slippage)
 
 
+def linear_gross_return(side, entry, exit_price) -> float:
+    """Gross linear-contract return on entry notional."""
+    return side * (exit_price - entry) / entry
+
+
 def net_return(side, entry_ref, parts, costs: Costs) -> float:
     """Net return as a fraction of entry notional. parts = [(weight, ref_exit,
     reason)], weights sum to 1. Stops use the shared gap-aware fill; TP limits
@@ -294,7 +327,7 @@ def net_return(side, entry_ref, parts, costs: Costs) -> float:
             fill = ref  # already stop_fill()-adjusted by the simulator
         else:
             fill = ref * (1 - costs.slippage) if side == 1 else ref * (1 + costs.slippage)
-        gross = (fill / entry - 1.0) if side == 1 else (entry / fill - 1.0)
+        gross = linear_gross_return(side, entry, fill)
         total += w * (gross - costs.fee)
     return total
 
@@ -367,23 +400,51 @@ def _features(side, z: Zone, i, o_i, h_i, l_i, c_i, vol_ratio, atr, regime1, reg
 
 def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
                      costs: Costs = Costs(), whale: WhaleFlow | None = None,
-                     start=None, end=None, warmup_bars: int = 400):
+                     start=None, end=None, warmup_bars: int = 400,
+                     htf_context=None, live_decision: bool = False):
     """Setups with simulated outcomes. Only 1h bars whose decision time lies in
-    [start, end) are returned (earlier bars warm the indicators up)."""
+    [start, end) are returned (earlier bars warm the indicators up).
+
+    ``htf_context`` supplies validated completed 1h/4h/1d frames for the paper
+    decision path. ``live_decision`` returns only the current setup features and
+    levels; it never fabricates a next candle or simulates future outcomes.
+    """
+    if not isinstance(df5.index, pd.DatetimeIndex):
+        raise ValueError("5m candles require a datetime index")
+    df5 = df5.copy()
+    if df5.index.tz is not None:
+        df5.index = df5.index.tz_convert("UTC").tz_localize(None)
+    df5.index = df5.index.as_unit("ns")
     whale = whale or NeutralWhaleFlow()
-    bars = resample_ohlcv(df5, "1h")
-    bars4 = resample_ohlcv(df5, "4h")
+    if htf_context is not None:
+        if not getattr(htf_context, "valid", False):
+            raise ValueError("validated HTF context is required")
+        frames = htf_context.frames
+        if any(tf not in frames or frames[tf].empty for tf in ("1h", "4h", "1d")):
+            raise ValueError("validated HTF context is missing a required timeframe")
+        bars, bars4, daily = (frames["1h"], frames["4h"], frames["1d"])
+    else:
+        bars = resample_ohlcv(df5, "1h")
+        bars4 = resample_ohlcv(df5, "4h")
+        daily = resample_ohlcv(df5, "1D")
+    macro = (daily["close"] - daily["close"].rolling(3).mean()).fillna(0)
+    daily_ends = (daily.index + pd.Timedelta("1D")).to_numpy()
     tm = trend_memory(bars)
     tm4 = trend_memory(bars4, fast=12, slow=48, er_window=24)
     atr = wilder_atr(bars).to_numpy()
     o, h, l, c, v = (bars[k].to_numpy() for k in ("open", "high", "low", "close", "volume"))
     n = len(bars)
     piv_idx, piv_conf, piv_price = _pivots(h, l, params.pivot_k)
-    day_end, day_hi, day_lo = _daily_levels(df5)
+    if htf_context is None:
+        day_end, day_hi, day_lo = _daily_levels(df5)
+    else:
+        day_end = (daily.index + pd.Timedelta("1D")).to_numpy()
+        day_hi, day_lo = daily["high"].to_numpy(), daily["low"].to_numpy()
     ends = (bars.index + pd.Timedelta("1h")).to_numpy()
     ends4 = (bars4.index + pd.Timedelta("4h")).to_numpy()
     o5, h5, l5, c5 = (df5[k].to_numpy() for k in ("open", "high", "low", "close"))
     t5 = df5.index.to_numpy()
+    volume5 = df5["volume"].rolling(20).mean().shift(1).to_numpy()
     vol_mean = pd.Series(v).rolling(20).mean().shift(1).to_numpy()
 
     counts = {"bars": 0, "reaction": 0, "no_zone": 0, "stop_too_tight": 0,
@@ -393,7 +454,8 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
     start64 = None if start is None else np.datetime64(pd.Timestamp(start))
     end64 = None if end is None else np.datetime64(pd.Timestamp(end))
 
-    for i in range(max(warmup_bars, params.pivot_k * 2 + 20), n - 1):
+    last_i = n if live_decision else n - 1
+    for i in range(max(warmup_bars, params.pivot_k * 2 + 20), last_i):
         if (start64 is not None and ends[i] < start64) or (end64 is not None and ends[i] >= end64):
             continue
         a = atr[i]
@@ -403,15 +465,22 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
         rng = h[i] - l[i]
         if rng <= 0:
             continue
-        bull = c[i] > o[i] and ((min(o[i], c[i]) - l[i]) / rng >= 0.35 or (c[i] - o[i]) / rng >= 0.5)
-        bear = c[i] < o[i] and ((h[i] - max(o[i], c[i])) / rng >= 0.35 or (o[i] - c[i]) / rng >= 0.5)
+        last5 = int(np.searchsorted(t5, ends[i], side="left")) - 1
+        if last5 < 20 or t5[last5] + np.timedelta64(5, "m") != ends[i]:
+            continue
+        day_idx = int(np.searchsorted(daily_ends, ends[i], side="right")) - 1
+        if day_idx < 2:
+            continue
+        macro_side = int(np.sign(macro.iloc[day_idx]))
+        bull = c5[last5] > o5[last5]
+        bear = c5[last5] < o5[last5]
         if not (bull or bear):
             continue
         counts["reaction"] += 1
 
-        sel = (piv_conf <= i) & (piv_idx >= i - params.zone_lookback)
+        sel = (piv_conf < i) & (piv_idx >= i - params.zone_lookback)
         prices = piv_price[sel]; weights = np.ones(len(prices)); lastx = piv_idx[sel]
-        d = np.searchsorted(day_end, ends[i], side="right") - 1
+        d = np.searchsorted(day_end, ends[i] - np.timedelta64(1, "ns"), side="right") - 1
         if d >= 0:
             day_start_idx = int(np.searchsorted(ends, day_end[d], side="left"))
             prices = np.r_[prices, day_hi[d], day_lo[d]]
@@ -425,7 +494,7 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
             continue
 
         for side, cond in ((1, bull), (-1, bear)):
-            if not cond:
+            if not cond or macro_side == -side:
                 continue
             if side == 1:
                 cand = [z for z in zones if l[i] <= z.hi + 0.1 * a and l[i] >= z.lo - a
@@ -439,6 +508,26 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
                 counts["no_zone"] += 1
                 continue
             z = min(cand, key=key)
+            # Look for a completed 5m event during the just-closed hour.
+            # Its own volume must confirm it, and the reclaim must still hold.
+            trigger = None
+            for j in range(last5, max(20, last5 - 11) - 1, -1):
+                if (not np.isfinite(volume5[j]) or volume5[j] <= 0
+                        or df5["volume"].iloc[j] / volume5[j] < params.min_confirmation_volume_ratio):
+                    continue
+                if side == 1:
+                    sweep = l5[j] < z.lo and c5[j] >= z.hi
+                    breakout = c5[j - 1] <= z.hi < c5[j]
+                    held = c5[last5] >= z.hi
+                else:
+                    sweep = h5[j] > z.hi and c5[j] <= z.lo
+                    breakout = c5[j - 1] >= z.lo > c5[j]
+                    held = c5[last5] <= z.lo
+                if held and (sweep or breakout):
+                    trigger = "sweep" if sweep else "breakout"
+                    break
+            if trigger is None:
+                continue
             entry_ref = c[i]
             stop = (min(l[i], z.lo) - 0.25 * a) if side == 1 else (max(h[i], z.hi) + 0.25 * a)
             risk = (entry_ref - stop) * side
@@ -465,9 +554,11 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
 
             e5 = int(np.searchsorted(t5, ends[i], side="left"))
             if e5 >= len(t5) or t5[e5] != ends[i]:
-                counts["no_entry_bar"] += 1; continue
-            if (side == 1 and (o5[e5] <= stop or o5[e5] >= target)) or \
-               (side == -1 and (o5[e5] >= stop or o5[e5] <= target)):
+                if not live_decision:
+                    counts["no_entry_bar"] += 1; continue
+                e5 = None
+            if e5 is not None and ((side == 1 and (o5[e5] <= stop or o5[e5] >= target)) or \
+                                   (side == -1 and (o5[e5] >= stop or o5[e5] <= target))):
                 counts["gap_beyond_levels"] += 1; continue
 
             j4 = int(np.searchsorted(ends4, ends[i], side="right")) - 1
@@ -480,6 +571,20 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
             feats = _features(side, z, i, o[i], h[i], l[i], c[i], v[i] / vol_mean[i], a,
                               regime1, regime4, strength, persist, stop_frac, risk,
                               target_r, costs.round_trip, broken, ws)
+
+            if live_decision:
+                samples.append({
+                    "symbol": symbol, "side": side, "decision_time": pd.Timestamp(ends[i]),
+                    "entry_time": pd.Timestamp(ends[i]), "features": feats,
+                    "net_rr": net_rr, "stop_frac": stop_frac, "target_r": target_r,
+                    "regime1": regime1, "align1": regime1 * side,
+                    "strength": strength, "persist": persist, "macro_1d": macro_side,
+                    "trigger_5m": trigger, "volume_confirmed": True,
+                    "entry_ref_1h": float(entry_ref), "entry_open": None,
+                    "stop": float(stop), "target": float(target),
+                    "htf_context_asof": htf_context.asof.isoformat(),
+                })
+                continue
 
             k_fix, parts_fix = sim_fixed(side, o5, h5, l5, c5, e5, stop, target,
                                          params.max_hold_bars_5m, costs)
@@ -497,10 +602,14 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
             samples.append({
                 "symbol": symbol, "side": side, "decision_time": pd.Timestamp(ends[i]),
                 "entry_time": pd.Timestamp(t5[e5]),
-                "exit_time_fixed": pd.Timestamp(t5[k_fix]), "exit_time_hybrid": pd.Timestamp(t5[k_run]),
+                # OHLC outcomes are observable only after the exit candle closes.
+                "exit_time_fixed": pd.Timestamp(t5[k_fix]) + pd.Timedelta("5min"),
+                "exit_time_hybrid": pd.Timestamp(t5[k_run]) + pd.Timedelta("5min"),
                 "features": feats, "label": int(hit), "net_rr": net_rr,
                 "stop_frac": stop_frac, "target_r": target_r, "regime1": regime1,
                 "align1": regime1 * side, "strength": strength, "persist": persist,
+                "macro_1d": macro_side, "trigger_5m": trigger,
+                "volume_confirmed": True,
                 "runner": bool(runner_ok), "ret_fixed": ret_fix, "ret_hybrid": ret_run,
                 "reason_fixed": parts_fix[-1][2] if len(parts_fix) == 1 else "MIXED",
                 "reasons_hybrid": "/".join(p[2] for p in parts_run),
@@ -520,13 +629,18 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
 # Portfolio simulation
 # --------------------------------------------------------------------------
 def run_portfolio(samples, variant="hybrid", params: Params = Params(),
-                  costs: Costs = Costs(), start_equity=100.0, leverage=1.0):
-    """Time-ordered simulation. `samples` must carry 'p' and 'ev'. Realised
-    equity only; max drawdown is measured on closed trades."""
+                  costs: Costs = Costs(), start_equity=100.0, leverage=1.0,
+                  mark_frames=None):
+    """Time-ordered simulation with open-position marks at decision times.
+
+    Missing marks block new entries. The returned curve records realized
+    balances only and cannot establish intrabar drawdown.
+    """
+    from core.replay_accounting import mark_price_at, risk_observation_times
     exit_key = f"exit_time_{variant}"
     ret_key = f"ret_{variant}"
     events = sorted(samples, key=lambda s: s["entry_time"])
-    equity = peak = start_equity
+    equity = peak = marked_peak = start_equity
     open_pos, trades, skips = [], [], {}
     halted = False
     day, day_start_equity, day_pnl_halt = None, equity, False
@@ -543,12 +657,38 @@ def run_portfolio(samples, variant="hybrid", params: Params = Params(),
     def skip(reason):
         skips[reason] = skips.get(reason, 0) + 1
 
+    previous = events[0]["entry_time"] if events else None
     for s in events:
-        close_until(s["entry_time"])
-        d = s["entry_time"].normalize()
-        if d != day:
-            day, day_start_equity, day_pnl_halt = d, equity, False
-        if equity <= day_start_equity * (1 - params.daily_loss_halt):
+        now = s["entry_time"]
+        observations = risk_observation_times(mark_frames or {},
+            [(q["symbol"], q[exit_key]) for q in open_pos], previous, now)
+        missing_mark = False
+        for observed_at in observations:
+            close_until(observed_at)
+            marked = equity
+            for pos in open_pos:
+                mark = mark_price_at((mark_frames or {}).get(pos["symbol"]), observed_at)
+                entry = pos.get("entry_open")
+                if mark is None or entry is None or entry <= 0:
+                    missing_mark = True
+                    break
+                marked += pos["notional"] * (
+                    pos["side"] * (mark - entry) / entry - costs.fee - costs.slippage)
+            if missing_mark:
+                break
+            marked_peak = max(marked_peak, marked)
+            if marked <= marked_peak * (1 - params.drawdown_halt):
+                halted = True
+            observed_day = observed_at.normalize()
+            if observed_day != day:
+                day, day_start_equity, day_pnl_halt = observed_day, marked, False
+            if marked <= day_start_equity * (1 - params.daily_loss_halt):
+                day_pnl_halt = True
+        previous = now
+        if missing_mark:
+            skip("unpriced_open_position"); continue
+        sizing_equity = min(equity, marked)
+        if sizing_equity <= day_start_equity * (1 - params.daily_loss_halt):
             day_pnl_halt = True
         if halted or equity <= peak * (1 - params.drawdown_halt):
             halted = True
@@ -565,11 +705,11 @@ def run_portfolio(samples, variant="hybrid", params: Params = Params(),
             skip("max_open"); continue
         if any(q["symbol"] == s["symbol"] for q in open_pos):
             skip("symbol_busy"); continue
-        notional, risk_frac = size_position(equity, p, ev, s["stop_frac"], costs.round_trip,
+        notional, risk_frac = size_position(sizing_equity, p, ev, s["stop_frac"], costs.round_trip,
                                             params, leverage)
         if notional <= 0:
             skip("size_zero"); continue
-        room = equity * params.total_notional_cap * leverage - sum(q["notional"] for q in open_pos)
+        room = sizing_equity * params.total_notional_cap * leverage - sum(q["notional"] for q in open_pos)
         if room <= 0:
             skip("exposure_cap"); continue
         notional = min(notional, room)

@@ -133,6 +133,9 @@ def test_other_strategies_keep_300_bar_window():
 
 
 def test_report_accepts_hold_label_end_to_end(tmp_path, monkeypatch):
+    # This short synthetic fixture tests report formatting/strategy behavior.
+    # Real file eligibility is tested independently in test_phase5_consumer_gates.
+    monkeypatch.setattr(gr, "require_eligible_file", lambda path: None)
     data = tmp_path / "data"
     data.mkdir()
     trending(26000, seed=3).rename_axis("timestamp").to_csv(data / "AAA_USDT_5m.csv")

@@ -4,8 +4,8 @@ import pandas as pd
 import pytest
 
 from evolve.evaluate import (
-    CandidateError, _metrics, check_truncated_overlap, constraint_failures, load_candidate,
-    validate_candidate_source,
+    CandidateError, _metrics, check_truncated_overlap, constraint_failures,
+    evaluation_identity_hash, evaluate_candidate, load_candidate, validate_candidate_source,
 )
 
 
@@ -64,6 +64,58 @@ def test_load_candidate_uses_restricted_builtins(tmp_path, monkeypatch):
     monkeypatch.setattr(evaluate, "CANDIDATE_DIR", str(candidate_dir))
     strategy, _ = load_candidate("safe", object())
     assert strategy.analyze(pd.DataFrame()).signal.value == "HOLD"
+
+
+def test_candidate_worker_environment_does_not_inherit_credentials_or_user_paths():
+    from evolve.evaluate import candidate_worker_environment
+
+    env = candidate_worker_environment({
+        "API_KEY": "secret", "API_SECRET": "secret", "API_PASSPHRASE": "secret",
+        "LLM_API_KEY": "secret", "HOME": "private-home", "PYTHONPATH": "private-path",
+        "PATH": "system-path", "SYSTEMROOT": "system-root", "TEMP": "temp-dir",
+    })
+
+    assert env["PATH"] == "system-path"
+    assert env["SYSTEMROOT"] == "system-root"
+    assert env["TEMP"] == "temp-dir"
+    assert env["PYTHONPATH"]
+    assert env["PYTHON_DOTENV_DISABLED"] == "1"
+    assert not any(key in env for key in
+                   ("API_KEY", "API_SECRET", "API_PASSPHRASE", "LLM_API_KEY", "HOME"))
+
+
+def test_evaluation_identity_covers_costs_and_candidate_constraints():
+    costs = {"maker_fee": 0.0002, "taker_fee": 0.0005, "slippage": 0.0003}
+    context = {"stop_pct": 0.02, "min_target_pct": 0.05, "max_leverage": 1.0}
+    original = evaluation_identity_hash(costs, 30, 1.5, False, context)
+
+    assert evaluation_identity_hash(costs, 30, 1.5, False, context) == original
+    assert evaluation_identity_hash({**costs, "slippage": 0.0004}, 30, 1.5,
+                                    False, context) != original
+    assert evaluation_identity_hash(costs, 45, 1.5, False, context) != original
+    assert evaluation_identity_hash(costs, 30, 1.5, False,
+                                    {**context, "stop_pct": 0.03}) != original
+
+
+def test_evaluate_candidate_rejects_changed_bound_evaluation_settings(tmp_path, monkeypatch):
+    import evolve.evaluate as evaluate
+
+    candidate_path = tmp_path / "trial.py"
+    candidate_path.write_text("candidate-source", encoding="utf-8")
+    monkeypatch.setattr(evaluate, "candidate_path", lambda _name: str(candidate_path))
+    monkeypatch.setattr(evaluate, "history_fingerprint", lambda *_a, **_k: "same-data")
+    monkeypatch.setattr(evaluate, "validated_splits", lambda *_a, **_k: {})
+    monkeypatch.setattr(evaluate, "_evaluate_snapshot", lambda *_a, **_k: {"ok": True})
+
+    result = evaluate.evaluate_candidate(
+        "trial", fees={"maker_fee": 0.0002, "taker_fee": 0.0005, "slippage": 0.0003},
+        hold_minutes=30, stress_factor=1.5, identity_context={"stop_pct": 0.02})
+
+    with pytest.raises(ValueError, match="bound evaluation"):
+        evaluate.evaluate_candidate(
+            "trial", fees={"maker_fee": 0.0002, "taker_fee": 0.0005, "slippage": 0.0004},
+            hold_minutes=30, stress_factor=1.5, identity_context={"stop_pct": 0.02},
+            expected_binding=result["binding"])
 
 
 def test_truncated_overlap_check_accepts_causal_completed_bar_signals():

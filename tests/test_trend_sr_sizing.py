@@ -12,12 +12,13 @@ from core.trend_sr_sizing import (SizingParams, liquidation_distance, max_levera
                                   plan_entry, size_trade)
 
 PRM, COST = SizingParams(), 0.0026
+LIQ = dict(side=1, entry_cost_rate=0.0, exit_cost_rate=0.0, funding_cost_rate=0.0)
 ARGS = ["--parity", "--exchange", "kucoinfutures", "--strategy", "trend_sr_prob",
         "--timeframe", "5m", "--symbols", "ETH/USDT:USDT", "--disable-portfolio-profit-target"]
 
 
 def _size(p, stop, cap=0.40, ev=0.5, equity=100.0, scales=False):
-    return size_trade(equity, p, ev, stop, COST, cap, PRM, scales)
+    return size_trade(equity, p, ev, stop, COST, cap, PRM, scales, **LIQ)
 
 
 def test_no_edge_or_bad_input_is_rejected():
@@ -35,7 +36,7 @@ def test_leverage_and_risk_scale_with_probability():
 
 
 def test_maintenance_one_percent_stop_cap_binds():
-    assert max_leverage_for_stop(0.04) == pytest.approx(1 / 0.053)
+    assert max_leverage_for_stop(0.04, PRM, **LIQ) == pytest.approx(1 / 0.053)
     assert _size(0.80, 0.04)["leverage"] == pytest.approx(1 / 0.053)
     assert _size(0.80, 0.02)["leverage"] == pytest.approx(30.0)
 
@@ -46,7 +47,7 @@ def test_property_stop_inside_liquidation_and_risk_and_caps():
         p, stop = rnd.uniform(0.45, 0.95), rnd.uniform(0.006, 0.04)
         r = _size(p, stop)
         assert r["leverage"] >= PRM.lev_min
-        assert stop + PRM.buffer <= liquidation_distance(r["leverage"]) + 1e-12
+        assert stop + PRM.buffer <= liquidation_distance(r["leverage"], PRM, **LIQ) + 1e-12
         assert r["notional"] * (stop + COST) <= 100 * PRM.max_risk + 1e-9
         assert r["notional"] <= 40.0 + 1e-9            # notional cap does not grow with leverage
 
@@ -121,7 +122,7 @@ def _plan(p, entry, stop, target, side=Signal.LONG):
 
 def test_plan_entry_matches_engine_stop_risk_budget_and_liquidation():
     plan, cfg, rm = _plan(0.75, 1000.0, 980.0, 1060.0)
-    assert plan["allowed"] and plan["leverage"] == pytest.approx(30.0)
+    assert plan["allowed"] and plan["leverage"] == pytest.approx(29.11072555572375)
     assert plan["notional"] <= 40.0 + 1e-9
     assert plan["planned_stop_risk"] <= 1.0 + 1e-9              # engine's 1% budget on $100
     assert plan["stop_frac"] + 0.003 <= plan["liquidation_distance"]
@@ -156,6 +157,7 @@ def _bot(p, enabled=True, stop=98.0, target=106.0):
     bot.risk_manager.current_equity.return_value = 100.0
     bot.risk_manager.stop_costs_per_unit.side_effect = lambda entry, stop: entry * 0.0026
     bot.strategy.analyze.return_value = TrendSetup(p, stop, target)
+    bot.exchange.fetch_orderbook.return_value = {"bids": [[100.0, 10.0]], "asks": [[100.0, 10.0]]}
     return bot
 
 
@@ -168,7 +170,7 @@ def test_e2e_flag_on_sizes_by_probability_and_passes_leverage(monkeypatch):
     bot = _bot(0.75)
     _run(bot, monkeypatch)
     args = bot.exchange.create_market_order.call_args.args
-    assert args[3]["leverage"] == pytest.approx(30.0)
+    assert args[3]["leverage"] == pytest.approx(28.29646775193053)
     notional = args[2] * 100.0
     assert 0 < notional <= 40.0 + 1e-9
     assert notional * (0.02 + 0.0026) <= 1.0                  # at most 1% of the $100

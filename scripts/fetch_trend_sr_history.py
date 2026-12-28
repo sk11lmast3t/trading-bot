@@ -10,6 +10,7 @@ Refuses to write inside the live bot's folders or the research data folder.
 from __future__ import annotations
 
 import argparse
+import ntpath
 import os
 import sys
 import time
@@ -19,23 +20,42 @@ import pandas as pd
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-FORBIDDEN = ("logs", os.path.join("data", "paper_sessions"), "data_kucoin", "models", "evolve")
 COLUMNS = ["timestamp", "open", "high", "low", "close", "volume"]
 BAR_MS = 5 * 60 * 1000
 
 
 def ensure_isolated(path: str, repo: str = REPO) -> str:
-    real = os.path.realpath(os.path.expanduser(path))
-    for name in FORBIDDEN:
-        root = os.path.realpath(os.path.join(repo, name))
-        if real == root or real.startswith(root + os.sep):
-            raise SystemExit(f"Refusing to use {path}: it is inside the repo's '{name}' folder. "
-                             "Use a separate folder such as ~/replay_data.")
+    path = os.fspath(path)
+    # Network shares and drive-relative paths cannot be reliably bounded by
+    # the local repository check. Reject them before resolving any path.
+    drive, tail = ntpath.splitdrive(path)
+    if path.startswith(("\\\\", "//")) or (drive and (os.name != "nt" or not tail.startswith(("\\", "/")))):
+        raise SystemExit("Refusing network, foreign or drive-relative path.")
+    real = os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+    root = os.path.normcase(os.path.realpath(repo))
+    try:
+        inside = os.path.commonpath((real, root)) == root
+    except ValueError:
+        inside = False
+    if inside:
+        raise SystemExit(f"Refusing to use {path}: use a folder outside the repository.")
     return real
 
 
 def file_name(symbol: str) -> str:
-    return symbol.split(":")[0].replace("/", "_") + "_5m.csv"
+    name = symbol.split(":")[0].replace("/", "_")
+    if not name or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" for c in name):
+        raise ValueError("invalid symbol for output filename")
+    return name + "_5m.csv"
+
+
+def output_file(out: str, symbol: str) -> str:
+    """Reject existing symlinks that escape the selected output directory."""
+    root = ensure_isolated(out)
+    path = os.path.join(root, file_name(symbol))
+    if os.path.normcase(os.path.dirname(os.path.realpath(path))) != os.path.normcase(root):
+        raise SystemExit("Refusing output outside the selected directory.")
+    return path
 
 
 def fetch_symbol(exchange, symbol: str, since_ms: int, until_ms: int, limit: int = 200,
@@ -67,7 +87,9 @@ def update_file(path: str, fresh: pd.DataFrame) -> int:
         fresh = pd.concat([old, fresh]).drop_duplicates("timestamp", keep="last")
     fresh = fresh.sort_values("timestamp")
     tmp = path + ".tmp"
-    fresh.to_csv(tmp, index=False)
+    # Exclusive creation avoids following a pre-existing temporary symlink.
+    with open(tmp, "x", encoding="utf-8", newline="") as fh:
+        fresh.to_csv(fh, index=False)
     os.replace(tmp, path)
     return len(fresh)
 
@@ -88,6 +110,7 @@ def main(argv=None, exchange=None):
     ap.add_argument("--pause", type=float, default=0.0)
     args = ap.parse_args(argv)
     out = ensure_isolated(args.out)
+    paths = [output_file(out, symbol) for symbol in args.symbols]
     os.makedirs(out, exist_ok=True)
     if exchange is None:
         import ccxt
@@ -95,8 +118,7 @@ def main(argv=None, exchange=None):
     since = int(pd.Timestamp(args.since).timestamp() * 1000)
     until = int((pd.Timestamp(args.until) if args.until else pd.Timestamp.utcnow().tz_localize(None))
                 .timestamp() * 1000)
-    for symbol in args.symbols:
-        path = os.path.join(out, file_name(symbol))
+    for symbol, path in zip(args.symbols, paths):
         resume = last_timestamp_ms(path)
         start = max(since, resume + BAR_MS) if resume is not None else since
         df = fetch_symbol(exchange, symbol, start, until, pause=args.pause)

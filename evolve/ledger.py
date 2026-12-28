@@ -5,6 +5,7 @@ import json
 import os
 from datetime import datetime, timezone
 from core.fills import FILL_MODEL_VERSION
+from core.feedback_outbox import _journal_lock
 
 
 LEDGER_PATH = os.path.join("evolve", "ledger.jsonl")
@@ -22,6 +23,11 @@ def read_entries(path=LEDGER_PATH):
 
 
 def append_entry(entry, path=LEDGER_PATH):
+    with _journal_lock(os.fspath(path)):
+        return _append_entry_unlocked(entry, path)
+
+
+def _append_entry_unlocked(entry, path):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     record = {"recorded_at": datetime.now(timezone.utc).isoformat(),
               "fill_model_version": FILL_MODEL_VERSION, **entry}
@@ -31,6 +37,16 @@ def append_entry(entry, path=LEDGER_PATH):
         stream.flush()
         os.fsync(stream.fileno())
     return record
+
+
+def reserve_holdout(name, entry, candidate, path=LEDGER_PATH):
+    """Atomically claim the single holdout attempt among cooperating writers."""
+    with _journal_lock(os.fspath(path)):
+        if holdout_attempted(name, path):
+            raise RuntimeError(f"Holdout already attempted for {name}; second run refused")
+        if latest_candidate(name, path) != candidate:
+            raise RuntimeError("Candidate record changed before holdout reservation")
+        return _append_entry_unlocked(entry, path)
 
 
 def latest_candidate(name, path=LEDGER_PATH):

@@ -25,6 +25,7 @@ from core.indicators import Indicators
 from core.risk_manager import RiskManager
 from core.strategies import Signal, TradeSetup, get_strategy
 import main
+from core.research_data import require_eligible_file, require_grid_window
 
 
 class ReplayClock:
@@ -364,11 +365,13 @@ def main_cli():
     p.add_argument("--capital", type=float, default=100)
     p.add_argument("--out", default="reports")
     a = p.parse_args()
+    require_eligible_file(a.csv)
     frame = pd.read_csv(a.csv, index_col="timestamp", parse_dates=True).sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
     start, end = pd.Timestamp(a.start), pd.Timestamp(a.end)
     if end <= start:
         p.error("--end must be after --start")
+    require_grid_window(frame.index, start, end)
     fees = (a.maker_fee, a.taker_fee, a.slippage)
     cfg = make_cfg(a.strategy, a.symbol, a.hold_minutes, a.capital, fees)
     bot = run_bot(frame, a.symbol, cfg, start, end)
@@ -413,6 +416,8 @@ def main_cli():
         reason_matrix[(d["bot_exit_reason"], d["bt_exit_reason"])] += 1
     histogram_rows = [f"| {delta} | {count} |" for delta, count in sorted(histogram.items())]
     lines = [f"# Paper/backtester comparison: {a.symbol}", "",
+        "**EXPLORATORY PARITY DIAGNOSTIC — not formal validation or holdout evidence.** "
+        "It compares explicitly selected raw CSV windows and is not bound to frozen research partitions.", "",
         f"Window: {start} through {end} (end exclusive); strategy `{a.strategy}`; scenario `{a.scenario}`.",
         "", "Replay clock advances to each five-minute candle close. Only completed CSV candles are used. A flat forming row repeats the latest completed close as the sentinel that `process_symbol` drops before analysis and as the close mark `check_exits` reads. It contains no future OHLC information.", "",
         "## Nearest same-side entry offset histogram", "", "| Bot entry time minus Backtester entry time | Pairs |", "|---|---:|"] + histogram_rows

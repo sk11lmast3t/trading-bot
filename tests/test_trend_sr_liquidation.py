@@ -73,8 +73,9 @@ def test_no_liquidation_check_when_neither_mode_is_on():
     bot._close_position.assert_not_called()
 
 
-def test_stop_still_wins_when_it_is_inside_liquidation():
+def test_liquidation_precedes_stop_when_ohlc_order_is_ambiguous():
     bot = bot_for_liq(long_frame(), sizing_enabled=True, liq_price=91.0, sl=95, tp=110)
     bot.check_exits("X")
     args, kwargs = bot._close_position.call_args
-    assert args[3] == "STOP LOSS"
+    assert args[3] == "Paper liquidation"
+    assert args[2] == 91.0
