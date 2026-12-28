@@ -81,6 +81,34 @@ def test_portfolio_snapshot_includes_margin_exposure_and_unrealized_pnl():
     assert snapshot.remaining_exposure == pytest.approx(5.5)
 
 
+def test_portfolio_snapshot_marks_missing_and_stale_prices_unpriced():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    snapshot = portfolio_snapshot(10.0, {
+        "MISSING/USDT": {"entry_price": 100.0, "quantity": 0.1, "side": "long"},
+        "STALE/USDT": {"entry_price": 100.0, "mark_price": 90.0, "quantity": 0.1,
+                       "side": "short", "mark_time": now - timedelta(minutes=20)},
+    }, 0.5, 1.5, asof=now, max_mark_age_seconds=600)
+
+    assert snapshot.unpriced_symbols == ("MISSING/USDT", "STALE/USDT")
+    assert snapshot.gross_exposure == pytest.approx(20.0)
+
+
+def test_new_position_plan_fails_closed_when_existing_position_has_no_mark():
+    cfg = BotConfig()
+    cfg.adaptive_leverage.enabled = True
+    rm = RiskManager(cfg)
+    rm.register_position("BTC/USDT", 100.0, "long", leverage=1.0,
+                         margin=100.0, quantity=1.0, strategy="other")
+
+    plan = build_paper_trade_plan(cfg, rm, outcomes(), strategy="fixed-rule",
+                                  entry=100.0, stop=98.0, side="long")
+
+    assert not plan["allowed"]
+    assert plan["reason"] == "unpriced_or_stale_open_position"
+
+
 def test_new_trade_plan_is_limited_by_existing_margin_and_gross_exposure():
     cfg = BotConfig()
     cfg.scalping.initial_capital = 10.0

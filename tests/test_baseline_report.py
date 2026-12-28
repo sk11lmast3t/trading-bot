@@ -104,6 +104,9 @@ def synth(n, seed, vol=0.0012):
 
 
 def test_end_to_end_on_synthetic_data(tmp_path, monkeypatch):
+    # This short synthetic fixture tests report formatting/strategy behavior.
+    # Real file eligibility is tested independently in test_phase5_consumer_gates.
+    monkeypatch.setattr(gr, "require_eligible_file", lambda path: None)
     data = tmp_path / "data"
     data.mkdir()
     synth(26000, 3).to_csv(data / "AAA_USDT_5m.csv")          # ~3 months
@@ -114,7 +117,7 @@ def test_end_to_end_on_synthetic_data(tmp_path, monkeypatch):
         "--scenarios", "all_taker", "all_maker", "--jobs", "1", "--bootstrap", "200", "--date", "2026-01-01"])
     gr.main()
     text = (out / "baseline_2026-01-01.md").read_text(encoding="utf-8")
-    for needle in ["## 1. Data and method", "## 2. Verdict", "## 3. Results by scenario",
+    for needle in ["EXPLORATORY BASELINE DIAGNOSTIC", "## 1. Data and method", "## 2. Verdict", "## 3. Results by scenario",
                    "## 4. Where it works", "## 5. Maker-entry diagnostics", "## 6. Signal diagnostics",
                    "## 7. What this report does NOT prove", "AAA/USDT", "BBB/USDT",
                    "Accounting self-check", "**PASS**", "0.1th pct"]:

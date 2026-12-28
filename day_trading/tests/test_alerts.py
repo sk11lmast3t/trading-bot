@@ -9,7 +9,7 @@ import unittest
 import urllib.error
 from contextlib import redirect_stdout, redirect_stderr
 
-from _load import load, ROOT, FIX
+from day_trading.tests._load import load, ROOT, FIX
 
 alerts = load("trader-alerts", "alerts")
 

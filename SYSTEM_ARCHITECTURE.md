@@ -1,0 +1,307 @@
+# System Architecture — Unified Crypto Scalper (Audit Snapshot)
+
+## Current review workspace
+
+The sections below retain earlier audit snapshots unless they are repeated in
+the current-status list here. This list describes the current working changes.
+
+- `trend_sr_prob` is paper-only. Completed 1D direction and 4H regime
+  constrain 1H zones and 5M entry events. The paper wrapper passes the strict
+  completed-candle HTF frames into the strategy decision code; it does not
+  independently resample the higher timeframes. A sweep or breakout and its
+  volume check are separate. The live decision path does not append synthetic
+  future candles or simulate future outcomes.
+- Paper execution checks an order-book reference against the planned stop
+  and target before sizing. A quote does not guarantee a fill or depth for
+  the full order.
+- The market-flow interface accepts timestamped observations of executed trades,
+  depth, open interest, funding and transfers. Only aligned executions and depth
+  produce an inferred direction. No exchange or chain feed is connected by
+  default. Optional paper confirmation is independent of the model's neutral
+  flow feature.
+- `core/coinlobster_provider.py` is an optional read-only provider for radar
+  analytics. It is disabled by default and is wired only into the opt-in,
+  paper-only `trend_sr_prob` strategy. It preserves provider analytics as a
+  distinct category, applies freshness/coverage checks, caches the global radar
+  response, and reserves documented request credits in a local ledger. It does
+  not expose trade-level history to replay. The public keyless schema was
+  observed, while authenticated Free-key access and response schema remain
+  unverified; D05 is partial.
+- Models require fitted, finite coefficients and compatible feature metadata.
+  Target-first probability and conditional non-target return are used for EV.
+  Calibration and profitability still require fresh out-of-sample evidence.
+- Paper and replay liquidation boundaries are estimates. Exchange tiers,
+  funding settlement timing, mark prices and liquidation fees require separate
+  exchange-specific validation.
+- Research snapshots bind data and candidate content. Evolve promotion requires
+  a passing bound holdout, revalidates the current coverage-checked history
+  fingerprint, and paper execution checks the registered source hash. Baseline
+  and parity reports are labeled exploratory; generic frame/cache methods are
+  not formal research gates.
+  The snapshot process is not an operating-system security boundary. Full
+  source histories remain accessible to the local account. The candidate worker
+  is network-disabled but is not a restricted OS account or filesystem sandbox.
+- Portfolio risk checks use completed 5M marks and block entries when marks
+  are unavailable. The paper adaptive sizing planner also rejects missing or
+  stale marks on existing positions. Intrabar extrema and simultaneous fills
+  remain uncertain.
+- Feedback delivery uses a durable local outbox. Ambiguous sends require
+  reconciliation and are not automatically retried. Receiver deduplication and
+  end-to-end delivery have not been verified.
+- Pytest now discovers the crypto tests and both day-trading test trees with
+  distinct import names. The duplicate day-trading cases remain separately
+  collected and are not excluded.
+
+Audit date: 2026-12-25. Audit worktree: `trading-bot-audit-dev`, branch
+`feat/server-audit-safety-hardening`, based on `origin/main` commit `5c9e2f8`.
+Reference only: local `unified-crypto-scalper` checkout at `e2e67ab` (dirty,
+untouched); configured remote `origin/main` reported `7fcac494d4776116a93b91a7d8a16ffd74801764`
+(ahead/different; not fetched, merged, reset, or deployed).
+
+## 1. Scope, method, and trust boundaries
+
+- Source of truth for local code: this git worktree. Source of truth for
+  production state: **server reports only** (no SSH/runtime access from this
+  Windows host). No production state, model, journal, outbox, ledger, report,
+  backup, dataset, tmux session, or service was read, modified, restarted, or
+  executed.
+- Secrets (`.env`, `evolve/.llm_env`, `~/agents-lab/state/webhook.env`, webhook
+  auth URLs) were never read, printed, copied, or committed. No real webhook
+  requests were sent.
+- Out of scope and untouched: separate day-trading project
+  (`day_trading/`, `day-trader-tests/`, `.claude/skills/`), server-side `fut3`
+  paper run, production `/home/ubuntu/trading-bot` on `main` `5c9e2f8`.
+- No backtests, evolution cycles, Hermes runs, deployments, model replacements,
+  production leverage changes, or production strategy-config changes were made.
+
+## 2. Repository map at this branch HEAD
+
+| Area | Files / packages | Role |
+|---|---|---|
+| Entry points | `main.py`, `run_backtest.py`, `app_dashboard.py` | Paper/live bot CLI, fixed backtest script, Streamlit dashboard |
+| Config | `config/settings.py`, `config/measured_costs.json` | Dataclass defaults (paper mode), observed cost assumptions |
+| Core runtime | `core/exchange.py`, `risk_manager.py`, `fills.py`, `state.py`, `indicators.py`, `strategies.py`, `strategy_engine.py`, `backtester.py`, `candle_cache.py`, `walk_forward.py`, `adaptive_leverage.py` | Exchange simulation/connector, risk, fills, SQLite/state persistence, indicators, strategies and deterministic multi-strategy/timeframe arbitration, backtesting, leverage planning |
+| Trend/S-R research | `core/trend_sr_prob.py`, `trend_sr_live.py`, `trend_sr_sizing.py`, `trend_sr_early_exit.py`, `trend_sr_whale_proxy.py` | Isolated probability-model research, paper wrapper, opt-in sizing/early exit, upstream whale proxy with shared offline provider implementation |
+| ML | `core/gru_predictor.py`, `core/ml_optimizer.py`, `models/` | Optional TensorFlow GRU filter (default off) and ML utilities; GRU assets present |
+| Evolution | `evolve/__main__.py`, `propose.py`, `evaluate.py`, `gates.py`, `splits.py`, `costs.py`, `report.py`, `ledger.py`, `ledger.jsonl` (append-only) | Candidate proposal, network-disabled subprocess evaluation with source restrictions and identity checks, validation gates, calendar splits, reports; no OS sandbox |
+| Candidates | `strategies/candidates/gen_*.py`, `evolve_*.py` | Experimental strategy products; none promoted |
+| Scripts | `scripts/*.py` | Data download, baseline/paper/journal/parity reporting, trend-S-R research/training/replay, new coverage/hold-funnel diagnostics |
+| Other packages | `degen/` (observation collector/store/report), `scratchpad/`, tests in `tests/` | Independent observation-only tooling and tests |
+| Data | `data_kucoin/` (9 symbols), `data_smoke/` (2 symbols), `reports/`, `reports_smoke/` | Tracked sample CSVs and historical report snapshots |
+| New audit modules | `core/htf_context.py`, `whale_flow.py`, `data_coverage.py`, `replay_accounting.py`, `hold_diagnostics.py`, `feedback_outbox.py`; `scripts/coverage_report.py`, `hold_funnel_report.py`, `replay_paper_exits.py` | Offline diagnostics/enhancements (not wired into live loop) |
+
+Note: `catalogs/`, `runs/`, `shelves/`, and `archive/` described in some
+workspace notes are not tracked at this HEAD; local `logs/` and
+`data/paper_sessions/` are absent here.
+
+## 3. Runtime architecture (paper/live bot)
+
+```
+exchange/PaperExchange public candles + account marks
+        │
+        ▼
+main.UnifiedCryptoBot.run()  (5s polling loop, per-cycle exits first)
+        │
+        ├─ check_exits(symbol) ──► risk_manager / fills / exchange order or paper sim
+        │                          └─ persist_state() ─► SQLite / state snapshot (JSON/SQLite session)
+        │
+        ├─ portfolio profit target check (paper)
+        │
+        └─ process_symbol(symbol)
+              ├─ StrategyEngine.evaluate() or single strategy.analyze()
+              │     └─ deterministic strategy/timeframe arbitration, cost/reward filter,
+              │        timeframe compatibility/volume checks
+              ├─ decision record built (DECISION_FIELDS in main.py)
+              ├─ HOLD / skip branches write status:
+              │     skipped:hold, skipped:cost:..., skipped:risk:...,
+              │     skipped:long_only, skipped:gru_filter:..., skipped:position_open,
+              │     skipped:max_positions, skipped:trend_sr_sizing:...,
+              │     skipped:adaptive_risk:..., skipped:rr_sizing:..., skipped:zero_size,
+              │     skipped:max_position_notional, skipped:stop_risk:...,
+              │     skipped:portfolio_heat:..., skipped:maker..., skipped:entry...,
+              │     skipped:stop_loss_rejected, skipped:error:..., unknown:...
+              ├─ risk governor / sizing / stop & target placement
+              └─ exchange order submission (paper or live) + decision log append
+```
+
+Decision journal (`logs/decisions.csv`, server path reported) has 69 columns in
+`DECISION_FIELDS` (`main.py`), including identifiers/timing, signal/status,
+fill/fee/slippage/exit fields, observation fields (`atr_1h_pct`,
+`ema20_1h_slope_sign`, `trend_30m`, `rsi_5m`, ...), cost/reward fields, risk
+fields, and `strategy_skip_reasons` (JSON dict of `strategy@timeframe -> reason`).
+
+### Mode and safety defaults (`config/settings.py`, inspected)
+
+- `mode = "paper"`; default symbols BTC/ETH/SOL, 5m timeframe, active strategy
+  `ema_rsi_atr`; live requires explicit mode plus `CONFIRM_LIVE=YES`.
+- Paper mode uses `PaperExchange` / risk state; live uses `ExchangeConnector`
+  (CCXT, `testnet=True` config default, real orders possible if enabled — not
+  exercised).
+- GRU filter disabled (`use_gru_filter=False`); assets under `models/`.
+- `adaptive_leverage.enabled=False` (paper-only opt-in, min 1×–max 3×).
+- `trend_sr_sizing.enabled=False`; its opt-in range includes `lev_min=7.0`,
+  `lev_max=30.0`. **No production config was changed; 7×–30× leverage was not
+  enabled or tested.**
+- `backtest.funding_rate=0.0`; default maker/taker/slippage 0.0004/0.0006/0.0005
+  in `BacktestConfig`, while `config/measured_costs.json` records
+  0.0002/0.0005/0.0003.
+
+## 4. Feedback loop and Hermes boundary
+
+### 4.1 In-repo state
+
+The git tree contains **no** `feedback_loop.py`, `trade_feeder.py`, Hermes
+client, webhook env handling, or `trade_feedback_outbox.jsonl` references. The
+production feedback loop therefore lives outside this repository
+(server-reported paths under `~/agents-lab/state/feedback` and
+`~/agents-lab/state/webhook.env`, not accessed).
+
+### 4.2 External local copies found (read-only, redacted)
+
+Local Downloads copies (outside repo, untouched) were inspected with URLs and
+credential patterns redacted:
+
+- `feedback_loop.py` (6,502 bytes): older offline stdlib version; no
+  `load_webhook_url`, constructor takes no `webhook_url`.
+- `feedback_loop (1).py` (10,641 bytes): matches `trade_feeder.py`; adds
+  `load_webhook_url`, HTTP POST to configured webhook for channel
+  `trade-feedback`, and outbox fallback on error.
+- `trade_feeder.py` (3,541 bytes): reads closed rows from `logs/decisions.csv`
+  (filters `status == "closed"` and `exit_reason`, strategy prefix default
+  `trend_sr_prob`, optional `--all-strategies`, `--since`, `--apply`, `--post`),
+  records to `~/agents-lab/state/feedback` with `fed_ids.txt` dedupe.
+
+Observed feedback data flow (external code, **not live-verified**):
+
+```
+logs/decisions.csv (closed trades)
+  -> trade_feeder.py
+  -> feedback_loop.Feedback.record_trade()
+       append trades_learning.csv
+       rebuild sources_scorecard.csv, avoid_patterns.json
+       format exact message:
+         "{WIN|LOSS} {symbol} {side} {pnl_r:+.2f}R (source {source_id}, setup {setup}). "
+         "Source: n={n}, exp={expectancy_r:+.2f}R, status={status}, weight={weight}."
+         + " AVOID {setup}|{symbol}|{side} ({kind})." or " No avoid rule for this pattern."
+         + if insufficient_data: " Fewer than {min_n} trades: treat as noise."
+  -> webhook #trade-feedback (URL from env or webhook.env, never printed)
+     on any failure/no URL -> outbox JSONL {"channel","ts","text"}
+```
+
+Gaps in the external version: no durable per-event ID, no per-event delivery
+state/attempt count, no retry schedule, and failures are only implicitly
+represented by an outbox line; `last_delivery` is process-local. The
+production `feedback_loop.py`/`trade_feeder.py` and installed state are
+**UNKNOWN / REQUIRES ACCESS**. No webhook request was sent, and no server file
+was edited.
+
+### 4.3 Safe offline outbox helper added in this audit
+
+`core/feedback_outbox.py` (not wired to production) provides an append-only
+JSONL event journal with:
+
+- stable content-addressed event IDs (`make_event_id`, SHA-256 of
+  channel/timestamp/text) and caller-supplied IDs;
+- exact preservation of message `text`, `channel`, and `created_ts`
+  (no reformatting/normalization);
+- per-event status (`pending`, `in_flight`, `delivered`, `failed`,
+  `delivery_unknown`, `legacy_unknown`),
+  attempt count, timestamp, sanitized error label (URLs redacted, exception
+  class only);
+- process locks serialize attempts. Only a sender raising `DeliveryNotSent`
+  certifies a safe retry. Other exceptions and interrupted attempts remain
+  unknown until externally reconciled. Receiver-side idempotency is required
+  for exactly-once visible delivery;
+- `migrate_legacy_outbox` to copy legacy `{"channel","ts","text"}` lines into a
+  new journal without touching the original, marked `legacy_unknown` so they
+  are not auto-resent;
+- no network I/O and no credential/URL reads; callers inject a sender.
+
+### 4.4 Hermes runtime
+
+No Hermes code, config, install script, or runtime state exists in this
+repository/workspace that can be inspected safely. Hermes integration is
+therefore **UNKNOWN / REQUIRES ACCESS** and was left untouched; no Hermes run
+or automatic deployment/model replacement was attempted.
+
+## 5. Evolution and offline research architecture
+
+- `evolve/splits.py`: calendar-month partitions from date bounds; search = first 10, validation = months 11–12, holdout = final 2. The partition loader reads permitted row ranges and preceding warmup rows. This is an application-level boundary: the complete local history remains readable to same-user candidate code, and no OS sandbox seals holdout access. The coverage validator checks the history and selected windows.
+- `evolve/gates.py` (frozen): `validation_verdict` enforces ≥300 validation
+  trades, Bonferroni-adjusted CI lower bound > 0, majority positive validation
+  months and symbols, positive validation expectancy at 1.5× costs, and
+  positive search expectancy.
+- `evolve/ledger.jsonl`: append-only audit ledger; 21 candidate records, all
+  `failed`; latest `evolve_0021` recorded 2026-12-04 (search 741 trades,
+  −42.12 bps/trade, adjusted CI [-72.02, -8.78]; validation 121 trades < 300,
+  +4.06 bps/trade, CI crosses zero, 1/2 positive months). No candidate passed;
+  `config/paper_candidates.json` absent.
+- `core/trend_sr_prob.py` is an isolated research model (support/resistance
+  zones, features, logistic win-probability model, fixed-cost simulation).
+  `core/trend_sr_live.py` is the paper-only wrapper; `trend_sr_sizing.py`
+  (including 7×–30× opt-in range) and `trend_sr_early_exit.py` are opt-in and
+  default off. None are wired into the default live path.
+- `scripts/replay_paper_exits.py` replays closed-bar paper exit logic offline;
+  audit additions add opt-in realistic accounting flags. Stop-loss PnL uses the reference price and charges slippage once. Replay outputs must be outside the repository.
+- HTF context and mark selection validate completed candles at the decision
+  time. Future and forming rows do not affect earlier results. Unplaceable
+  timestamps fail closed. Replay and history-fetch outputs must be outside
+  the repository, with safe filenames and no network-share destinations.
+- Server-reported production `trend_sr_prob` settings (unverified): $50 equity,
+  $0.50 stop risk, cycle 4760, max hold 525600 min, early exit 1R, stagnation
+  6h, ±0.25R. No production config touched.
+
+## 6. Component classification
+
+| Component | Classification | Evidence / notes |
+|---|---|---|
+| `main.py` orchestration, `core/exchange.py`, `risk_manager.py`, `fills.py`, `state.py`, `strategies.py`, `strategy_engine.py`, `indicators.py` | **IMPLEMENTED AND VERIFIED** (repo snapshot; static audit) | Tracked code and tests exist; not executed against server in this audit; production server active is server-reported |
+| `core/backtester.py`, `candle_cache.py`, `walk_forward.py`, `scripts/parity_replay.py`, `paper_report.py`, `journal_report.py` | **IMPLEMENTED AND VERIFIED** (repo snapshot; static audit) | Existing repo tooling; no backtests/parity runs performed |
+| `evolve/` package, frozen gates/splits, ledger | **IMPLEMENTED AND VERIFIED** (repo snapshot; read-only) | 21 failed entries; guardrails unmodified; no evolve cycle run |
+| `strategies/candidates/*`, `gen_08_v3` | **EXPERIMENTAL** | Research candidates; none promoted (`paper_candidates.json` absent) |
+| `core/trend_sr_prob.py`, `trend_sr_live.py`, `trend_sr_sizing.py`, `trend_sr_early_exit.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Isolated paper/research components; opt-in flags default off; production usage server-reported only |
+| `core/gru_predictor.py`, `core/ml_optimizer.py`, `models/*` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Optional GRU filter default disabled; assets tracked locally |
+| `core/websocket_feed.py` | **EXPERIMENTAL** | README notes unfinished duplicate definitions/no connect-disconnect; not integrated |
+| `run_backtest.py`, `app_dashboard.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Standalone script/dashboard; not part of trading loop |
+| `degen/` | **EXPERIMENTAL** (observation-only) | No network source, no order/wallet code |
+| `core/htf_context.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Strict completed 1H/4H/1D bridge from 5m bars; offline tests pass; not called by live loop |
+| `core/whale_flow.py`, `core/trend_sr_whale_proxy.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Provider interface + neutral/static/legacy/volume-shock offline providers; no real whale data provider wired |
+| `core/data_coverage.py`, `scripts/coverage_report.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Offline coverage/thin-symbol report; generated `reports/coverage_2026-12-25.*` |
+| `core/replay_accounting.py`, realistic flags in `scripts/replay_paper_exits.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Opt-in liquidation/funding/MTM equity/margin; legacy options remain opt-in; reference-price stop accounting corrected |
+| `core/hold_diagnostics.py`, `scripts/hold_funnel_report.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Offline read-only HOLD/skip funnel diagnostics from decision CSV; tests use fixtures (no production log locally) |
+| `core/feedback_outbox.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Offline durable outbox library; tests pass; no network; production loop untouched |
+| Server feedback loop / `trade_feeder.py` / webhook installation | **UNKNOWN / REQUIRES ACCESS** | Local Downloads copies inspected read-only; actual server state/wiring unverified |
+| Hermes runtime / agents-lab automation | **UNKNOWN / REQUIRES ACCESS** | No repo code; not inspected; untouched |
+| Production server `trend_sr_prob` paper run, state JSON, decision journal, outbox, model `models/trend_sr_prob_model.json`, server reports/scripts | **REQUIRES ACCESS** (server-reported) | Paths/status reported only; not read or modified locally |
+| Thin-coin server data (RIVER, EDEN, JELLYJELLY, POWER, GRAM, USELESS) | **REQUIRES ACCESS** (missing locally) | Local report shows `missing_data`; no fabrication |
+| Historical reports in `reports/`, `reports_smoke/` | **IMPLEMENTED AND VERIFIED** (preserved snapshots) | Dated artifacts; not current performance evidence; untouched |
+| `day_trading/`, `day-trader-tests/`, `.claude/skills/` | **EXPERIMENTAL** (separate project) | Out of scope; untouched |
+
+## 7. Data flows and known gaps
+
+- **Candle data:** tracked 5m CSVs only locally; production/server histories
+  not present. `core/candle_cache.py` supports paging long histories; tests not
+  run here.
+- **Thin coins:** local coverage report confirms 9 covered symbols and 6
+  missing expected thin symbols. Coverage checks complete calendar months and UTC
+  base-step checks; never fabricates candles.
+- **HTF context:** `compute_htf_context(df5, asof, required=("1h","4h","1d"))`
+  resamples completed 5m bars into completed 1H/4H/1D candles with strict UTC
+  alignment and rejects stale/incomplete context (`HTFContextError`). Offline
+  only, not wired into decisions.
+- **Whale flow:** providers return explicit statuses
+  (`available`/`unavailable`/`stale`/`invalid`/`error`); `NeutralWhaleProvider`
+  is default; `VolumeShockWhaleProvider` uses causal volume shock with no
+  external wallet data. `provider_coverage` reports per-symbol availability.
+- **Replay accounting:** closed-bar engine plus optional mark-to-market equity,
+  isolated-margin liquidation (gap-through fills at bar open; liquidation level
+  within bar), signed/conservative funding, and fee/slippage costs; legacy
+  default path remains byte-compatible in behavior/outputs.
+- **Decision/HOLD diagnostics:** parses `logs/decisions.csv` read-only, maps
+  status strings to funnel categories (skip/cost/risk/sizing/execution/etc.),
+  breaks down `strategy_skip_reasons` on HOLD and all rows, reports malformed
+  JSON/missing fields explicitly, and never writes the log.
+- **Unresolved/unverified:** server production runtime behavior, Hermes wiring,
+  feedback delivery state, live model, server thin-coin data, and production
+  deployment state remain unverified. No automatic deployment/model replacement
+  was attempted.

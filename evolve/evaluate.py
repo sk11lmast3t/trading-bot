@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import math
 import os
@@ -13,7 +14,8 @@ from collections import Counter, defaultdict
 import numpy as np
 import pandas as pd
 
-from evolve.splits import DataSplit, discover_splits, load_partition
+from core.research_data import validated_splits
+from evolve.splits import DataSplit, load_partition
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +27,7 @@ BLOCKED_CALLS = {"getattr", "setattr", "delattr", "globals", "locals", "vars",
                  "type", "dir", "breakpoint", "input"}
 PANDAS_IO_CALLS = {"to_csv", "to_pickle", "to_parquet", "to_json", "to_excel"}
 NUMPY_IO_CALLS = {"load", "save", "savez", "loadtxt", "fromfile", "tofile", "memmap"}
+WORKER_ENV_KEYS = {"PATH", "SYSTEMROOT", "WINDIR", "PATHEXT", "TEMP", "TMP"}
 
 
 class CandidateError(ValueError):
@@ -112,10 +115,11 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     return __import__(name, globals, locals, fromlist, 0)
 
 
-def load_candidate(name, config):
+def load_candidate(name, config, *, source=None):
     path = candidate_path(name)
-    with open(path, encoding="utf-8") as stream:
-        source = stream.read()
+    if source is None:
+        with open(path, encoding="utf-8") as stream:
+            source = stream.read()
     class_name = validate_candidate_source(source)
     from core.strategies import BaseStrategy, Signal, TradeSetup
     import builtins
@@ -138,6 +142,67 @@ def load_candidate(name, config):
     if not callable(getattr(strategy, "analyze", None)):
         raise CandidateError("Candidate strategy must implement analyze(df)")
     return strategy, source
+
+
+def history_fingerprint(data_dir, *, snapshot_dir=None):
+    """Hash the exact bytes used for research, optionally copying to a private snapshot."""
+    from pathlib import Path
+    paths = sorted(Path(data_dir).glob("*_5m.csv"))
+    if not paths:
+        raise ValueError("No research histories")
+    manifest = {}
+    for path in paths:
+        digest = hashlib.sha256()
+        before = path.stat()
+        target = open(Path(snapshot_dir) / path.name, "xb") if snapshot_dir else None
+        try:
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    if target:
+                        target.write(chunk)
+        finally:
+            if target:
+                target.close()
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
+            raise ValueError(f"Research history changed while reading: {path.name}")
+        manifest[path.name] = digest.hexdigest()
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+
+def validated_history_fingerprint(data_dir):
+    """Hash a private data snapshot only after formal coverage validation."""
+    with tempfile.TemporaryDirectory(prefix="evolve_validated_history_") as snapshot:
+        digest = history_fingerprint(data_dir, snapshot_dir=snapshot)
+        validated_splits(snapshot)
+        return digest
+
+
+def candidate_worker_environment(source_env=None):
+    """Build a small child environment that carries no caller credentials."""
+    source_env = os.environ if source_env is None else source_env
+    env = {key: source_env[key] for key in WORKER_ENV_KEYS if source_env.get(key)}
+    env["PYTHONPATH"] = ROOT
+    env["PYTHON_DOTENV_DISABLED"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def evaluation_identity_hash(fees, hold_minutes, stress_factor, long_only,
+                             identity_context=None):
+    """Bind candidate evaluation settings that must remain stable across stages."""
+    settings = {
+        "fees": {str(key): float(value) for key, value in sorted(
+            (fees or DEFAULT_COSTS).items())},
+        "hold_minutes": float(hold_minutes),
+        "stress_factor": float(stress_factor),
+        "long_only": bool(long_only),
+        "identity_context": identity_context or {},
+    }
+    encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"),
+                         allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class _LongOnlyStrategy:
@@ -205,7 +270,18 @@ def _metrics(trades, reps=2000, seed=7, alpha=0.05):
                 "median_stop_pct": None, "median_target_pct": None,
                 "target_before_stop_rate": None}
     rng = np.random.default_rng(seed)
-    samples = rng.choice(values, size=(reps, len(values)), replace=True).mean(axis=1)
+    # Resample complete UTC days to retain within-day and cross-symbol dependence.
+    blocks = defaultdict(list)
+    for trade in trades:
+        if float(trade.notional) > 0:
+            day = pd.Timestamp(trade.entry_time)
+            if day.tzinfo is not None:
+                day = day.tz_convert("UTC").tz_localize(None)
+            blocks[day.normalize()].append(float(trade.pnl) / float(trade.notional) * 10000)
+    totals = np.array([sum(v) for v in blocks.values()])
+    counts = np.array([len(v) for v in blocks.values()])
+    draws = rng.integers(0, len(totals), size=(reps, len(totals)))
+    samples = totals[draws].sum(axis=1) / counts[draws].sum(axis=1)
     alpha = min(max(float(alpha), 1e-6), 0.5)
     low, high = np.quantile(samples, [0.025, 0.975])
     adjusted_low, adjusted_high = np.quantile(samples, [alpha / 2, 1 - alpha / 2])
@@ -213,6 +289,7 @@ def _metrics(trades, reps=2000, seed=7, alpha=0.05):
     symbol_values = defaultdict(list)
     reasons = Counter()
     stop_distances, target_distances = [], []
+    geometry = []
     for trade in trades:
         if float(trade.notional) <= 0:
             continue
@@ -225,12 +302,16 @@ def _metrics(trades, reps=2000, seed=7, alpha=0.05):
         if entry is not None and stop is not None and target is not None:
             entry = float(entry)
             if entry > 0:
-                stop_distances.append(abs(entry - float(stop)) / entry * 100.0)
-                target_distances.append(abs(float(target) - entry) / entry * 100.0)
+                stop_pct = abs(entry - float(stop)) / entry * 100.0
+                target_pct = abs(float(target) - entry) / entry * 100.0
+                stop_distances.append(stop_pct)
+                target_distances.append(target_pct)
+                geometry.append((stop_pct, target_pct, float(getattr(trade, "leverage", 1.0))))
     month_means = {key: float(np.mean(val)) for key, val in sorted(month_values.items())}
     symbol_means = {key: float(np.mean(val)) for key, val in sorted(symbol_values.items())}
     return {
         "trades": len(values), "net_bps_per_trade": float(values.mean()),
+        "bootstrap_unit": "UTC day", "bootstrap_blocks": len(totals),
         "bootstrap_95_ci": [float(low), float(high)],
         "adjusted_ci": [float(adjusted_low), float(adjusted_high)],
         "profitable_months": sum(value > 0 for value in month_means.values()),
@@ -242,6 +323,7 @@ def _metrics(trades, reps=2000, seed=7, alpha=0.05):
         "exit_reasons": dict(sorted(reasons.items())),
         "median_stop_pct": float(np.median(stop_distances)) if stop_distances else None,
         "median_target_pct": float(np.median(target_distances)) if target_distances else None,
+        "trade_geometry": geometry,
         "target_before_stop_rate": (float(reasons.get("TP", 0)) /
                                      (reasons.get("TP", 0) + reasons.get("SL", 0))
                                      if reasons.get("TP", 0) + reasons.get("SL", 0) else None),
@@ -254,6 +336,15 @@ def constraint_failures(result, stop_pct=0.02):
     stop = base.get("median_stop_pct")
     target = base.get("median_target_pct")
     failures = []
+    geometry = base.get("trade_geometry")
+    if geometry is None:
+        failures.append("per-trade geometry evidence is missing")
+    else:
+        for index, (stop_value, target_value, leverage) in enumerate(geometry):
+            if (not all(math.isfinite(v) for v in (stop_value, target_value, leverage))
+                    or not 0.6 * stop_pct * 100 <= stop_value <= 1.4 * stop_pct * 100
+                    or target_value < 2 * stop_value or leverage > 1.0):
+                failures.append(f"trade {index + 1} violates stop, target or 1x leverage limits")
     if stop is None:
         failures.append("no completed trades to measure median stop distance")
     elif not 0.6 * stop_pct * 100.0 <= float(stop) <= 1.4 * stop_pct * 100.0:
@@ -293,15 +384,34 @@ def load_costs(maker_fee=None, taker_fee=None, slippage=None, costs_path="config
 
 def evaluate_candidate(name, partition="search", data_dir="data", fees=None,
                        hold_minutes=30.0, timeout=1800, trials=1, stress_factor=1.0,
-                       long_only=False):
+                       long_only=False, expected_binding=None, identity_context=None):
+    """Evaluate immutable private copies of history and candidate source."""
+    with tempfile.TemporaryDirectory(prefix="evolve_snapshot_") as snapshot:
+        data_hash = history_fingerprint(data_dir, snapshot_dir=snapshot)
+        splits = validated_splits(snapshot)
+        path = candidate_path(name)
+        with open(path, encoding="utf-8") as stream:
+            source = stream.read()
+        binding = {"code_sha256": hashlib.sha256(source.encode()).hexdigest(),
+                   "data_sha256": data_hash,
+                   "evaluation_sha256": evaluation_identity_hash(
+                       fees, hold_minutes, stress_factor, long_only, identity_context)}
+        if expected_binding is not None and binding != expected_binding:
+            raise ValueError("Candidate or research history differs from the bound evaluation")
+        result = _evaluate_snapshot(name, partition, snapshot, fees, hold_minutes, timeout,
+                                    trials, stress_factor, long_only, source, binding, splits,
+                                    identity_context)
+        return {**result, "binding": binding}
+
+
+def _evaluate_snapshot(name, partition, data_dir, fees, hold_minutes, timeout, trials,
+                       stress_factor, long_only, source, binding, splits=None,
+                       identity_context=None):
     """Evaluate in a network-disabled child process with a hard timeout."""
     if partition not in ("search", "validation", "holdout"):
         raise ValueError(partition)
-    path = candidate_path(name)
-    with open(path, encoding="utf-8") as stream:
-        code = stream.read()
-    validate_candidate_source(code)
-    splits = discover_splits(data_dir)
+    splits = splits if splits is not None else validated_splits(data_dir)
+    validate_candidate_source(source)
     payload = {
         "name": name, "partition": partition, "data_dir": os.path.abspath(data_dir),
         "splits": {symbol: {"path": split.path,
@@ -311,7 +421,8 @@ def evaluate_candidate(name, partition="search", data_dir="data", fees=None,
                   for symbol, split in splits.items()},
         "fees": fees or DEFAULT_COSTS, "hold_minutes": float(hold_minutes),
         "trials": max(1, int(trials)), "stress_factor": float(stress_factor),
-        "long_only": bool(long_only),
+        "long_only": bool(long_only), "source": source, "binding": binding,
+        "identity_context": identity_context or {},
     }
     with tempfile.TemporaryDirectory(prefix="evolve_eval_") as td:
         payload_path = os.path.join(td, "payload.json")
@@ -324,10 +435,7 @@ def evaluate_candidate(name, partition="search", data_dir="data", fees=None,
             "sys.argv=['evolve.evaluate','--worker',sys.argv[1]]; "
             "runpy.run_module('evolve.evaluate',run_name='__main__')"
         )
-        env = {k: v for k, v in os.environ.items()
-               if k not in {"LLM_API_KEY", "API_KEY", "API_SECRET"}}
-        env["PYTHON_DOTENV_DISABLED"] = "1"
-        env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        env = candidate_worker_environment()
         try:
             result = subprocess.run(
                 [sys.executable, "-c", worker, payload_path], cwd=ROOT, env=env,
@@ -357,6 +465,24 @@ def _worker(payload_path):
     from core.backtester import Backtester
     from core.strategies import Signal
 
+    current_splits = validated_splits(payload["data_dir"])
+    manifest = {os.path.basename(s.path): hashlib.sha256(s.snapshot).hexdigest()
+                for s in current_splits.values()}
+    data_hash = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    if (data_hash != payload["binding"]["data_sha256"]
+            or hashlib.sha256(payload["source"].encode()).hexdigest() != payload["binding"]["code_sha256"]
+            or evaluation_identity_hash(
+                payload["fees"], payload["hold_minutes"], payload["stress_factor"],
+                payload["long_only"], payload.get("identity_context"))
+            != payload["binding"].get("evaluation_sha256")):
+        raise ValueError("Evaluation snapshot identity mismatch")
+    for symbol, spec in payload["splits"].items():
+        current = current_splits.get(symbol)
+        if current is None or current.path != spec["path"] or any(
+            [[str(a), str(b)] for a, b in getattr(current, part)] != spec[part]
+            for part in ("search", "validation", "holdout")
+        ):
+            raise ValueError("Research split changed before worker execution")
     all_results = {}
     trials = payload["trials"]
     adjusted_alpha = 0.05 / trials
@@ -379,22 +505,17 @@ def _worker(payload_path):
         merged_trades = []
         for symbol, spec in payload["splits"].items():
             partition_windows = [tuple(pd.Timestamp(x) for x in pair) for pair in spec[payload["partition"]]]
-            split = DataSplit(
-                symbol, spec["path"],
-                tuple(tuple(pd.Timestamp(x) for x in pair) for pair in spec["search"]),
-                tuple(tuple(pd.Timestamp(x) for x in pair) for pair in spec["validation"]),
-                tuple(tuple(pd.Timestamp(x) for x in pair) for pair in spec["holdout"]),
-            )
+            split = current_splits[symbol]
             frame = load_partition(split, payload["partition"])
-            probe, _ = load_candidate(payload["name"], cfg)
+            probe, _ = load_candidate(payload["name"], cfg, source=payload["source"])
             warm = max(300, int(getattr(probe, "lookback_bars", 0)))
-            if not check_truncated_overlap(lambda: load_candidate(payload["name"], cfg)[0], frame, warm):
+            if not check_truncated_overlap(lambda: load_candidate(payload["name"], cfg, source=payload["source"])[0], frame, warm):
                 raise CandidateError(f"Look-ahead check failed on shared {symbol} signal bars")
             for start, end in partition_windows:
                 i0, i1 = frame.index.searchsorted(start), frame.index.searchsorted(end)
                 segment = frame.iloc[max(0, i0 - warm):i1].copy()
                 bt = Backtester(cfg, max_hold_minutes=payload["hold_minutes"])
-                bt.strategy, _ = load_candidate(payload["name"], cfg)
+                bt.strategy, _ = load_candidate(payload["name"], cfg, source=payload["source"])
                 if payload.get("long_only"):
                     bt.strategy = long_only_strategy(bt.strategy)
                 bt.run(segment, symbol=symbol, trade_from=start)

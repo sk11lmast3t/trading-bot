@@ -1,5 +1,6 @@
 """Summarize observational trade journal CSV data without ranking strategies."""
 import argparse
+from contextlib import nullcontext
 import csv
 import math
 from collections import Counter, defaultdict
@@ -48,7 +49,8 @@ def _bucket(column, row):
 
 
 def report(path):
-    with open(path, newline="", encoding="utf-8") as stream:
+    source = nullcontext(path) if hasattr(path, "read") else open(path, newline="", encoding="utf-8")
+    with source as stream:
         rows = list(csv.DictReader(stream))
 
     print(f"Journal rows: {len(rows)}")

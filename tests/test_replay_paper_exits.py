@@ -170,10 +170,10 @@ def test_hold_cap_closes_a_trade_that_nothing_else_closes():
 # ------------------------------------------------------------------ portfolio rules
 def fake_sample(sym, t, side=1, entry=100.0, stop=98.0, target=105.0):
     return {"symbol": sym, "decision_time": pd.Timestamp(t), "side": side, "entry_ref_1h": entry,
-            "stop": stop, "target": target}
+            "entry_open": entry, "stop": stop, "target": target}
 
 
-FRAMES = {k: None for k in ("A/USDT", "B/USDT", "C/USDT", "D/USDT")}
+FRAMES = {k: flat_frame(12 * 24 * 4) for k in ("A/USDT", "B/USDT", "C/USDT", "D/USDT")}
 
 
 def stub_replayer(results):
@@ -230,11 +230,28 @@ def test_summary_outlier_checks():
 # ------------------------------------------------------------------ end to end on synthetic history
 @pytest.fixture(scope="module")
 def history(tmp_path_factory):
+    from dataclasses import replace
+    from core.trend_sr_prob import Params
     d = tmp_path_factory.mktemp("hist")
     for i, base in enumerate(("AAA", "BBB", "CCC")):
         df = synth(10 + i)
         df.rename_axis("timestamp").reset_index().to_csv(d / f"{base}_USDT_5m.csv", index=False)
-    return str(d)
+    # These short synthetic series exercise replay mechanics. The real
+    # file/partition gate is tested separately in test_phase5_consumer_gates.
+    def synthetic_window(data_dir, symbols, start, end, *, search_only=False):
+        frames = {}
+        for symbol in symbols:
+            base = R.base_of(symbol)
+            frame = pd.read_csv(os.path.join(data_dir, f"{base}_USDT_5m.csv"),
+                                index_col="timestamp", parse_dates=True)
+            frames[f"{base}/USDT"] = frame.loc[frame.index < end]
+        return frames
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(R, "load_research_window", synthetic_window)
+        # Small fixture only. Production training retains its minimum of 150.
+        patch.setattr(R, "Params", lambda: replace(Params(), min_train_samples=3))
+        yield str(d)
 
 
 def test_train_then_replay_end_to_end(history, tmp_path):

@@ -151,7 +151,7 @@ class ExchangeConnector:
         ohlcv = self.exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-        df.set_index('timestamp', inplace=True)
+        df = df.set_index('timestamp')
         return df
 
     def fetch_orderbook(self, symbol: str, limit: int = 20) -> Dict:
@@ -458,6 +458,17 @@ class PaperExchange:
         """Use the risk manager as the balance authority for bot-managed paper trades."""
         self._balance_source = source
 
+    def fetch_orderbook(self, symbol, limit=20):
+        """Read public depth for a paper execution reference."""
+        ex = self._current_public
+        if ex is None or not callable(getattr(ex, "fetch_order_book", None)):
+            return None
+        try:
+            return ex.fetch_order_book(symbol, limit=limit)
+        except Exception as exc:
+            logger.warning("Public paper quote unavailable for %s: %s", symbol, exc)
+            return None
+
     def _init_public_exchanges(self):
         name = str(self.config.exchange.name).lower()
         ex_class = getattr(ccxt, name, None)
@@ -535,7 +546,7 @@ class PaperExchange:
                 ohlcv = ex.fetch_ohlcv(symbol, timeframe, since=int(since), limit=limit)
             df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
             df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-            df.set_index('timestamp', inplace=True)
+            df = df.set_index('timestamp')
             return df
         except Exception as e:
             logger.error("pinned candle exchange %s failed for %s %s: %s; skipping bar",
@@ -625,16 +636,43 @@ class PaperExchange:
         position = self.positions.get(symbol)
         if not position:
             return None
-        leverage = float(position.get('leverage') or 1.0)
-        if leverage <= 1.0:
-            return None
-        maintenance = float(self.config.adaptive_leverage.maintenance_margin_rate)
-        entry = float(position.get('entryPrice') or 0.0)
-        if entry <= 0 or maintenance >= 1.0 / leverage:
-            return None
-        if position.get('side') == 'long':
-            return entry * (1.0 - 1.0 / leverage + maintenance)
-        return entry * (1.0 + 1.0 / leverage - maintenance)
+        if getattr(getattr(self.config, 'trend_sr_sizing', None), 'enabled', False):
+            from core.trend_sr_sizing import (
+                SizingParams, estimated_liquidation_price, liquidation_cost_rates,
+                liquidation_distance,
+            )
+            try:
+                side = {'long': 1, 'short': -1}[position['side']]
+                leverage = float(position['leverage'])
+                params = SizingParams.from_config(self.config)
+                costs = liquidation_cost_rates(self.config, entry_fill=True)
+                distance = liquidation_distance(leverage, params, side=side,
+                    margin_mode=position.get('marginMode', 'isolated'), **costs)
+                # A fully collateralized long can have no positive liquidation price.
+                if side == 1 and distance >= 1:
+                    if float(position['entryPrice']) <= 0 or float(position['contracts']) <= 0:
+                        raise ValueError("Invalid position")
+                    return None
+                return estimated_liquidation_price(
+                    float(position['entryPrice']), float(position['contracts']), side, leverage,
+                    params, margin_mode=position.get('marginMode', 'isolated'), **costs)
+            except (KeyError, AttributeError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("Invalid paper liquidation inputs") from exc
+        from core.replay_accounting import liquidation_distance
+        from core.trend_sr_sizing import liquidation_cost_rates
+        try:
+            direction = {'long': 1, 'short': -1}[position['side']]
+            entry = float(position['entryPrice'])
+            leverage = float(position['leverage'])
+            distance = liquidation_distance(leverage,
+                float(self.config.adaptive_leverage.maintenance_margin_rate),
+                side=direction, **liquidation_cost_rates(self.config, entry_fill=True))
+            if not math.isfinite(entry) or entry <= 0:
+                raise ValueError('invalid entry')
+            boundary = entry * (1 - direction * distance)
+            return None if direction == 1 and boundary <= 0 else boundary
+        except (KeyError, AttributeError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError('Invalid paper liquidation inputs') from exc
 
     @staticmethod
     def _min_amount_in_base_units(market, limits):

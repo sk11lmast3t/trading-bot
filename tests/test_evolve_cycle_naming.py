@@ -1,3 +1,4 @@
+import hashlib
 import pytest
 
 import evolve.__main__ as evolve_cli
@@ -43,7 +44,9 @@ def isolated_cycle(tmp_path, monkeypatch):
     })
     def fake_evaluate_candidate(name, partition, **kwargs):
         evaluation_calls.append({"name": name, "partition": partition, **kwargs})
-        return {}
+        return {"binding": {"code_sha256": hashlib.sha256(
+            (candidate_dir / f"{name}.py").read_text(encoding="utf-8").encode()).hexdigest(),
+            "data_sha256": "fixture"}}
     monkeypatch.setattr(evolve_cli, "evaluate_candidate", fake_evaluate_candidate)
     monkeypatch.setattr(evolve_cli, "validation_verdict", lambda *args: {
         "verdict": "failed", "reason_failed": [],

@@ -23,8 +23,10 @@ def _series(n=24000, seed=3):
     open_ = np.r_[close[0], close[:-1]]
     hi = np.maximum(open_, close) + np.abs(rng.normal(0, 0.12, n))
     lo = np.minimum(open_, close) - np.abs(rng.normal(0, 0.12, n))
-    return pd.DataFrame({"open": open_, "high": hi, "low": lo, "close": close,
-                         "volume": rng.uniform(50, 150, n)}, index=idx)
+    volume = rng.uniform(50, 150, n)
+    volume[::7] *= 2
+    return pd.DataFrame({"open": open_, "high": hi + .5, "low": lo - .5, "close": close,
+                         "volume": volume}, index=idx)
 
 
 @pytest.fixture(scope="module")
@@ -67,6 +69,29 @@ def test_future_bars_do_not_change_the_decision(data):
     assert np.allclose(a["features"], b["features"], atol=1e-12)
 
 
+def test_live_setup_consumes_validated_context_without_future_simulation(data, monkeypatch):
+    from core import trend_sr_prob
+
+    df, samples = data
+    t = next(s["decision_time"] for s in samples
+             if (df.index < s["decision_time"]).sum() >= MIN_5M_BARS)
+    prefix = df[df.index < t]
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("live setup must not independently resample or simulate future bars")
+
+    monkeypatch.setattr(trend_sr_prob, "resample_ohlcv", forbidden)
+    monkeypatch.setattr(trend_sr_prob, "sim_fixed", forbidden)
+    monkeypatch.setattr(trend_sr_prob, "sim_runner", forbidden)
+    sample, reason = latest_setup_sample(prefix, Params(), Costs(), asof=t)
+
+    assert reason == "setup"
+    assert sample is not None
+    assert sample["htf_context_asof"] == t.isoformat()
+    assert sample["entry_open"] is None
+    assert sample["entry_time"] == t
+
+
 def test_not_hour_boundary_and_short_history_hold(data):
     df, _ = data
     got, why = latest_setup_sample(df.iloc[:MIN_5M_BARS + 3], Params(), Costs())
@@ -96,6 +121,14 @@ def test_model_round_trip(tmp_path):
     save_model(m, path, {"note": "test"})
     again = load_model(path)
     assert np.allclose(m.predict(X), again.predict(X))
+    with open(path, encoding="utf-8") as stream:
+        payload = json.load(stream)
+    assert payload["meta"]["model_sha256"]
+    payload["w"][0] += 0.01
+    tampered = tmp_path / "tampered.json"
+    tampered.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="artifact hash"):
+        load_model(str(tampered))
     with pytest.raises(FileExistsError):
         save_model(m, path)
 
@@ -127,11 +160,17 @@ def test_strategy_is_paper_only_and_fails_closed_without_model(tmp_path):
 def test_strategy_emits_setup_matching_the_backtest(data, tmp_path):
     df, samples = data
     path = str(tmp_path / "m.json")
-    save_model(LogisticModel(), path)           # unfitted: p = base rate
+    from core.trend_sr_prob import STRATEGY_FEATURE_VERSION
+    rng = np.random.default_rng(2)
+    x = rng.normal(size=(400, len(FEATURES)))
+    model = LogisticModel().fit(x, (x[:, 0] > 0).astype(float))
+    model.w[:] = 0
+    model.w[0] = 5
+    save_model(model, path, {"non_target_r": -1.0, "feature_version": STRATEGY_FEATURE_VERSION})
     strat = TrendSrProbStrategy(_Cfg(), model_path=path)
-    strat.model.base_rate = 0.9                 # force the probability gates open
     t = [s["decision_time"] for s in samples if (df.index < s["decision_time"]).sum() >= MIN_5M_BARS][0]
     ref = next(s for s in samples if s["decision_time"] == t)
+    strat.clock = lambda: t
     out = strat.analyze(df[df.index < t])
     assert out.signal == (Signal.LONG if ref["side"] == 1 else Signal.SHORT)
     assert out.stop_loss == pytest.approx(ref["stop"]) and out.take_profit == pytest.approx(ref["target"])

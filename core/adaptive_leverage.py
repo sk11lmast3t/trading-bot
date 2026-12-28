@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
 from typing import Iterable
 
@@ -32,6 +33,7 @@ class PortfolioSnapshot:
     maximum_gross_exposure: float
     remaining_exposure: float
     maximum_margin: float
+    unpriced_symbols: tuple[str, ...] = ()
 
 
 def wilson_lower_bound(wins: int, total: int, z: float = 1.96) -> float:
@@ -96,21 +98,44 @@ def estimate_edge(trades: Iterable[dict], min_samples: int = 100,
 
 def portfolio_snapshot(realized_balance: float, positions: dict,
                        max_margin_allocation_pct: float,
-                       max_gross_exposure_pct: float) -> PortfolioSnapshot:
-    """Compute equity, margin reservation, unrealized P&L, and exposure."""
+                       max_gross_exposure_pct: float, *, asof=None,
+                       max_mark_age_seconds: float | None = None) -> PortfolioSnapshot:
+    """Compute equity, margin reservation, unrealized P&L, and exposure.
+
+    If ``asof`` is supplied, every open position must have a valid, fresh mark
+    timestamp. Unpriced positions remain visible and callers can fail closed.
+    """
     balance = float(realized_balance)
     gross = used_margin = unrealized = 0.0
-    for position in (positions or {}).values():
+    unpriced = []
+    now = _utc_datetime(asof) if asof is not None else None
+    for symbol, position in (positions or {}).items():
         try:
             entry = float(position.get("entry_price") or position.get("entryPrice") or 0.0)
             quantity = float(position.get("quantity") or position.get("contracts") or 0.0)
-            mark = float(position.get("mark_price") or position.get("markPrice") or entry)
+            raw_mark = position.get("mark_price") or position.get("markPrice")
+            mark = float(raw_mark) if raw_mark is not None else float("nan")
             leverage = max(float(position.get("leverage") or 1.0), 1.0)
-            notional = abs(mark * quantity) if quantity > 0 and mark > 0 else float(position.get("notional") or 0.0)
+            notional = (abs(mark * quantity) if quantity > 0 and math.isfinite(mark) and mark > 0
+                        else abs(entry * quantity) if quantity > 0 and entry > 0
+                        else float(position.get("notional") or 0.0))
             side = str(position.get("side") or "long").lower()
         except (TypeError, ValueError):
+            unpriced.append(str(symbol))
             continue
         if not math.isfinite(notional) or notional < 0:
+            unpriced.append(str(symbol))
+            continue
+        mark_time = _utc_datetime(position.get("mark_time")) if now is not None else None
+        age = (now - mark_time).total_seconds() if now is not None and mark_time is not None else None
+        if (not math.isfinite(mark) or mark <= 0 or
+                (now is not None and (age is None or age < 0 or
+                 (max_mark_age_seconds is not None and age > max_mark_age_seconds)))):
+            unpriced.append(str(symbol))
+            # Reserve known exposure/margin, but do not invent a mark or PnL.
+            entry_notional = abs(entry * quantity) if entry > 0 and quantity > 0 else float(position.get("notional") or 0.0)
+            gross += entry_notional
+            used_margin += float(position.get("margin") or entry_notional / leverage)
             continue
         gross += notional
         used_margin += float(position.get("margin") or notional / leverage)
@@ -129,7 +154,21 @@ def portfolio_snapshot(realized_balance: float, positions: dict,
         maximum_gross_exposure=max_gross,
         remaining_exposure=max(0.0, max_gross - gross),
         maximum_margin=max_margin,
+        unpriced_symbols=tuple(sorted(unpriced)),
     )
+
+
+def _utc_datetime(value):
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def _lower_tier(value: float, maximum: float) -> float:
@@ -216,7 +255,11 @@ def build_paper_trade_plan(config, risk_manager, history, *, strategy: str,
     snapshot = portfolio_snapshot(
         risk_manager.current_balance, risk_manager.open_positions,
         adaptive.max_margin_allocation_pct, adaptive.max_gross_exposure_pct,
+        asof=risk_manager.clock(), max_mark_age_seconds=600.0,
     )
+    if snapshot.unpriced_symbols:
+        return {"allowed": False, "reason": "unpriced_or_stale_open_position",
+                "unpriced_symbols": snapshot.unpriced_symbols, "portfolio": snapshot}
     estimate = estimate_edge(history, adaptive.min_oos_trades,
                              adaptive.history_window)
     peak_equity = float(getattr(risk_manager, "peak_equity", risk_manager.peak_balance))
@@ -258,15 +301,26 @@ def build_paper_trade_plan(config, risk_manager, history, *, strategy: str,
 
     # The stop must be reached before isolated liquidation. Lower leverage one
     # tier at a time if the configured stop is too close to a liquidation price.
-    while leverage > 1.0:
-        maintenance = adaptive.maintenance_margin_rate
-        liq = (entry * (1.0 - 1.0 / leverage + maintenance)
-               if str(side).lower() in ("long", "buy") else
-               entry * (1.0 + 1.0 / leverage - maintenance))
-        stop_before_liquidation = (stop > liq if str(side).lower() in ("long", "buy")
-                                   else stop < liq)
-        if stop_before_liquidation:
+    from core.replay_accounting import liquidation_price
+    direction = 1 if str(side).lower() in ("long", "buy") else -1
+    entry_cost = entry_fee + entry_slippage
+    exit_cost = exit_fee + exit_slippage
+    funding_reserve = abs(funding_rate) * config.risk.max_hold_time_minutes / 480.0
+    while True:
+        try:
+            liq = liquidation_price(entry, direction, leverage, adaptive.maintenance_margin_rate,
+                entry_cost_rate=entry_cost, exit_cost_rate=exit_cost,
+                funding_cost_rate=funding_reserve)
+            safe = direction * (stop - liq) > 0
+        except ValueError:
+            # A fully collateralized long can have no positive boundary.
+            # Reject conservatively when the shared model cannot price it.
+            safe = False
+        if safe:
             break
+        if leverage <= 1.0:
+            return {"allowed": False, "reason": "stop_not_ahead_of_liquidation",
+                    "leverage": leverage, "portfolio": snapshot, "estimate": estimate}
         leverage = _lower_tier(leverage, adaptive.max_leverage)
         reason = "reduced_to_keep_stop_ahead_of_liquidation"
 

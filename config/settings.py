@@ -51,6 +51,9 @@ class ScalpingConfig:
 @dataclass
 class StrategyConfig:
     active_strategy: str = "ema_rsi_atr"     # combined, kairi_disparity, crypto_laggard, ema_rsi_atr, momentum_scalper, grid_scalper, orderbook_imbalance
+    coinlobster_enabled: bool = field(
+        default_factory=lambda: os.getenv("COINLOBSTER_ENABLED", "false").strip().lower()
+        in {"1", "true", "yes", "on"})
     
     # EMA / Momentum parameters
     ema_fast: int = 8

@@ -1,6 +1,7 @@
 import os
 
 import pytest
+from tests.evolve_review_helpers import seed_bound_candidate
 
 import evolve.evaluate as evaluate
 import evolve.propose as propose
@@ -119,7 +120,7 @@ def test_api_key_is_read_only_from_llm_env_file(tmp_path):
 
 def test_build_prompt_reads_the_data_dir_it_is_given(tmp_path, monkeypatch):
     seen = []
-    monkeypatch.setattr(propose, "discover_splits", lambda path: seen.append(path) or {})
+    monkeypatch.setattr(propose, "validated_splits", lambda path: seen.append(path) or {})
     monkeypatch.setattr(propose, "_journal_summary", lambda *_: "")
     monkeypatch.setattr(propose, "_baseline_search_tables", lambda *_: "")
     ledger = tmp_path / "ledger.jsonl"
@@ -158,10 +159,10 @@ def test_second_holdout_is_refused_and_promotion_requires_pass_and_holdout(tmp_p
     (tmp_path / "evolve").mkdir()
     with pytest.raises(RuntimeError, match="passed validation"):
         evolve_cli.promote("trial")
-    evolve_cli.append_entry({"event": "candidate", "name": "trial", "verdict": "passed"})
+    result = seed_bound_candidate(tmp_path, monkeypatch)
     with pytest.raises(RuntimeError, match="single holdout"):
         evolve_cli.promote("trial")
-    monkeypatch.setattr(evolve_cli, "evaluate_candidate", lambda *a, **k: {"pass": True})
+    monkeypatch.setattr(evolve_cli, "evaluate_candidate", lambda *a, **k: result)
     monkeypatch.setattr(evolve_cli, "load_costs", lambda *args: {
         "maker_fee": 0.0002, "taker_fee": 0.0005, "slippage": 0.0003,
     })

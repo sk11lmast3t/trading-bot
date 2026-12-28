@@ -39,7 +39,15 @@ class WalkForwardEngine:
             cur = cur + pd.DateOffset(months=self.step_months)
         return out
 
+    def run_validated(self, data_dir, symbol, start, end, evaluate):
+        """Evaluate only a validated search window; caches cannot bypass it."""
+        from core.research_data import load_research_window
+        frame = load_research_window(data_dir, [symbol], start, end, search_only=True)[symbol]
+        frame = frame.loc[frame.index >= pd.Timestamp(start)]
+        return self.run(frame, evaluate)
+
     def run(self, df: pd.DataFrame, evaluate: Callable, cache_path: Optional[str] = None) -> Dict:
+        """Exploratory frame/cache API without formal provenance guarantees."""
         if (df is None or (hasattr(df, "empty") and df.empty)) and cache_path and os.path.exists(cache_path):
             df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
         oos_results = []

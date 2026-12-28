@@ -19,8 +19,9 @@ import tempfile
 import unittest
 import urllib.error
 from contextlib import redirect_stdout, redirect_stderr
+from unittest.mock import patch
 
-from _load import load, FIX, ROOT
+from day_trading.tests._load import load, FIX, ROOT
 
 entry = load("trader-entry", "entry")
 
@@ -309,6 +310,8 @@ class Network(unittest.TestCase):
 
     def setUp(self):
         self.calls, self.sleeps = [], []
+        self._utc_now = entry.utc_now
+        entry.utc_now = lambda: datetime.datetime(2026, 10, 19, 14, 15)
         self._open, self._sleep = entry._open_url, entry._sleep
         entry._sleep = lambda s: self.sleeps.append(s)
         with open(TSLA) as fh:
@@ -316,6 +319,7 @@ class Network(unittest.TestCase):
 
     def tearDown(self):
         entry._open_url, entry._sleep = self._open, self._sleep
+        entry.utc_now = self._utc_now
 
     def answers(self, *codes):
         seq = list(codes)
@@ -350,7 +354,8 @@ class Network(unittest.TestCase):
 
     def test_still_busy_is_one_plain_error(self):
         self.answers(429, 429, 429, 429)
-        code, out, err = run(["check", "TSLA", "--now", "2026-10-19 10:15"])
+        with patch.object(entry, "utc_now", return_value=DT(2026, 10, 19, 14, 15)):
+            code, out, err = run(["check", "TSLA", "--now", "2026-10-19 10:15"])
         self.assertEqual(code, 1)
         self.assertIn("HTTP 429", err)
         self.assertNotIn("Traceback", err)

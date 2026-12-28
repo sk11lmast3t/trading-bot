@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 
-from _load import load, ROOT, FIX
+from day_trading.tests._load import load, ROOT, FIX
 
 size = load("trader-budget", "size")
 

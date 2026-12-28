@@ -1,12 +1,17 @@
 import argparse
 import json
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
 _MODE = "paper"
 DB_PATH = Path("data") / "paper.db"
+
+
+def _utcnow_naive():
+    """UTC wall time in the database's existing naive-UTC format."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def set_mode(mode):
@@ -109,7 +114,7 @@ def _init(conn):
 def save_position_at_entry(symbol, side, size, entry_price, tp, sl, strategy,
                            entry_time=None, status="open", leverage=1.0, margin=0.0):
     if entry_time is None:
-        entry_time = datetime.utcnow().isoformat()
+        entry_time = _utcnow_naive().isoformat()
     conn = _conn()
     try:
         conn.execute(
@@ -137,7 +142,7 @@ def record_trade(pnl, symbol, exit_reason, exit_time=None, *, strategy="", notio
                  funding_cost=0.0, fees=0.0, slippage=0.0, gross_pnl=None,
                  oos_validated=False):
     if exit_time is None:
-        exit_time = datetime.utcnow().isoformat()
+        exit_time = _utcnow_naive().isoformat()
     conn = _conn()
     try:
         conn.execute(
@@ -166,7 +171,7 @@ def record_event(event_type, payload, ts=None):
     future telemetry rather than being claimed as populated.
     """
     if ts is None:
-        ts = datetime.utcnow().isoformat()
+        ts = _utcnow_naive().isoformat()
     conn = _conn()
     try:
         conn.execute("INSERT INTO events (ts, type, payload) VALUES (?,?,?)", (ts, event_type, payload if isinstance(payload, str) else json.dumps(payload)))
@@ -318,7 +323,7 @@ def strategy_performance():
 
 
 def report(days=7):
-    since = (datetime.utcnow() - timedelta(days=days)).isoformat()
+    since = (_utcnow_naive() - timedelta(days=days)).isoformat()
     conn = _conn()
     try:
         events = conn.execute("SELECT COUNT(*) c FROM events WHERE ts>=?", (since,)).fetchone()["c"]

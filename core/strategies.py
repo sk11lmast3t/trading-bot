@@ -425,19 +425,31 @@ class MtfTrendPullbackStrategy(BaseStrategy):
 def get_strategy(config) -> BaseStrategy:
     name = config.strategy.active_strategy
     if name.startswith("candidate:"):
-        from evolve.evaluate import load_candidate
+        import hashlib
+        import json
+        from evolve.evaluate import candidate_path, load_candidate
         candidate = name.split(":", 1)[1]
         with open("config/paper_candidates.json", encoding="utf-8") as stream:
-            registered = __import__("json").load(stream).get("paper_only", [])
+            registry = json.load(stream)
+            registered = registry.get("paper_only", [])
         if config.mode != "paper" or candidate not in registered:
             raise ValueError("Candidate strategies are registered for paper mode only")
-        return load_candidate(candidate, config)[0]
+        with open(candidate_path(candidate), encoding="utf-8") as stream:
+            source = stream.read()
+        expected = registry.get("bindings", {}).get(candidate, {}).get("code_sha256")
+        if not expected or hashlib.sha256(source.encode()).hexdigest() != expected:
+            raise ValueError("Paper candidate source differs from its approved binding")
+        return load_candidate(candidate, config, source=source)[0]
     if name == "trend_sr_prob":
         # Paper research strategy. Imported lazily so no other run loads it.
         if config.mode != "paper":
             raise ValueError("trend_sr_prob is registered for paper mode only")
         from core.trend_sr_live import TrendSrProbStrategy
-        return TrendSrProbStrategy(config)
+        flow_provider = None
+        if getattr(config.strategy, "coinlobster_enabled", False):
+            from core.coinlobster_provider import provider_from_environment
+            flow_provider = provider_from_environment(enabled=True)
+        return TrendSrProbStrategy(config, flow_provider=flow_provider)
     strategies = {
         "mtf_trend_pullback": MtfTrendPullbackStrategy,
         "ema_rsi_atr": EmaRsiAtrStrategy,
