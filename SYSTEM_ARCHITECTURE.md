@@ -58,6 +58,12 @@ Reference only: local `unified-crypto-scalper` checkout at `e2e67ab` (dirty,
 untouched); configured remote `origin/main` reported `7fcac494d4776116a93b91a7d8a16ffd74801764`
 (ahead/different; not fetched, merged, reset, or deployed).
 
+## Current multi-timeframe paper workflow
+
+mtf_30m_trend_15m_setup_5m_entry is a separately selectable paper rule. The engine downloads and closes 5-minute candles; the strategy builds only fully completed 15-minute and 30-minute bars. It requires a 30-minute EMA(20) trend and slope, a direction-matched 15-minute EMA(20) pullback/recovery in the recent four completed bars, and a 5-minute close crossing back through the fast EMA. Stop distance is 1.5 x 15-minute ATR(14); target distance is 2R. The score of 0.70 is a fixed ranking value, not an estimated win probability. Existing cost and portfolio risk checks remain downstream. The older mtf_trend_pullback and trend_sr_prob strategies remain available and unchanged.
+
+The current research probability artifact was trained for the old hourly decision setup. It is deliberately not attached to this new rule. Calibrated probability-dependent targets or leverage require independent chronological training/evaluation for this exact feature and entry definition. Evolve may evaluate candidate source in its documented research path; it does not automatically rewrite or deploy production strategy code. Hermes is a documentation/reasoning assistant only and must not receive exchange credentials or permission to run orders.
+
 ## 1. Scope, method, and trust boundaries
 
 - Source of truth for local code: this git worktree. Source of truth for

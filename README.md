@@ -88,6 +88,16 @@ The tests use mocked HTTP responses. They make no CoinLobster calls and need no 
 - **Open positions and drawdown:** mark-to-market and completed-bar checks are available in accounting/replay paths. Missing marks should block the affected research sizing path, but marks are not continuous tick-level risk. Final open positions and intrabar extremes remain simulation limitations.
 - **Liquidation:** D08 uses direction-aware linear-contract math and cost/funding assumptions. The estimate does not reproduce KuCoin’s maintenance tiers, contract rounding, mark/index behavior, exact funding settlement, liquidation fees, or execution engine. It is not an exchange liquidation quote.
 
+## Multi-timeframe paper strategy
+
+The optional mtf_30m_trend_15m_setup_5m_entry strategy evaluates the completed 30-minute EMA trend, looks for a completed 15-minute pullback-and-recovery setup, then waits for a completed 5-minute EMA reclaim before proposing an entry. Its initial stop is 1.5 times 15-minute ATR and its target is 2R. It is selected explicitly in paper mode; it does not replace the default strategy or the existing trend_sr_prob model.
+
+The returned 0.70 value is a fixed rule-ranking score, not a calibrated 70% win probability. It does not increase leverage. Existing portfolio, stop-risk, margin and exposure caps continue to govern the paper order. This strategy has regression tests for the three-stage gate and completed higher-timeframe aggregation, but it has not been trained or evaluated as a probability model and has no claim of profitability. Small Solana-token discovery remains a separate integration and is not supplied by this strategy.
+
+Preview a $100, 1x-cap paper configuration without starting a run: python main.py --mode paper --exchange kucoin --strategy mtf_30m_trend_15m_setup_5m_entry --timeframe 5m --symbols BTC/USDT ETH/USDT SOL/USDT --capital 100 --max-leverage 1 --show-config
+
+Verify CLI symbol/config syntax with python main.py --help before starting a run. Keep portfolio capital and exposure limits explicit.
+
 ## Architecture map
 
 ### `core/`

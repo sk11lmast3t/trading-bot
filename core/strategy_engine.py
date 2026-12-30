@@ -13,7 +13,7 @@ from core.adaptive_leverage import estimate_edge
 from core.strategies import (
     CombinedStrategy, CryptoLaggardStrategy, EmaRsiAtrStrategy, GridScalperStrategy,
     KairiDisparityStrategy, MomentumScalperStrategy, MtfTrendPullbackStrategy,
-    OrderbookStrategy, Signal, TradeSetup,
+    OrderbookStrategy, Signal, TradeSetup, Mtf30m15m5mPaperStrategy,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,6 +58,10 @@ STRATEGIES = {
         StrategyInfo("combined", CombinedStrategy, ("ema_fast", "ema_medium", "ema_slow", "rsi", "atr", "macd_hist", "bb_upper", "bb_lower", "disparity_25"), 30, "long/short", context="runs its four built-in constituent rules",
                      supported_timeframes=("1m", "3m", "5m", "15m", "30m", "1h")),
         StrategyInfo("mtf_trend_pullback", MtfTrendPullbackStrategy, ("ema_fast", "rsi", "atr"), 720, "long/short", context="5m entry bars with completed 30m and 1h context",
+                     supported_timeframes=("5m",)),
+        StrategyInfo("mtf_30m_trend_15m_setup_5m_entry", Mtf30m15m5mPaperStrategy,
+                     ("ema_fast",), 720, "long/short",
+                     context="completed 30m trend, 15m pullback setup and 5m reclaim trigger; fixed rule score, not calibrated probability",
                      supported_timeframes=("5m",)),
     )
 }

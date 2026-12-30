@@ -10,7 +10,10 @@ import pytest
 from config.settings import BotConfig
 from core.backtester import Backtester
 from core.indicators import Indicators
-from core.strategies import MtfTrendPullbackStrategy, Signal, completed_bars, get_strategy
+from core.strategies import (
+    Mtf30m15m5mPaperStrategy, MtfTrendPullbackStrategy, Signal,
+    completed_bars, get_strategy,
+)
 
 SPEC = importlib.util.spec_from_file_location(
     "gen_report_mtf", os.path.join(os.path.dirname(__file__), "..", "scripts", "generate_baseline_report.py"))
@@ -148,3 +151,51 @@ def test_report_accepts_hold_label_end_to_end(tmp_path, monkeypatch):
     text = (tmp_path / "r" / "baseline_2026-01-01.md").read_text(encoding="utf-8")
     assert "mtf_trend_pullback@60" in text and "mtf_trend_pullback@240" in text
     assert "**PASS**" in text
+
+
+def test_new_30m_15m_5m_rule_long_requires_all_three_stages(monkeypatch):
+    cfg = BotConfig()
+    strategy = Mtf30m15m5mPaperStrategy(cfg)
+    idx = pd.date_range("2026-01-01", periods=800, freq="5min")
+    close = np.full(800, 100.0)
+    close[-2], close[-1] = 100.0, 102.0
+    frame = pd.DataFrame({
+        "open": close, "high": close + 1, "low": close - 1,
+        "close": close, "volume": 1.0, "ema_fast": 101.0,
+    }, index=idx)
+    h15 = pd.DataFrame({
+        "open": np.full(30, 120.0), "high": np.full(30, 122.0),
+        "low": np.full(30, 119.0), "close": np.full(30, 121.0),
+    }, index=pd.date_range("2026-01-01", periods=30, freq="15min"))
+    h30 = pd.DataFrame({
+        "open": np.full(30, 120.0), "high": np.full(30, 132.0),
+        "low": np.full(30, 119.0), "close": np.linspace(100, 130, 30),
+    }, index=pd.date_range("2026-01-01", periods=30, freq="30min"))
+    monkeypatch.setattr("core.strategies.completed_bars",
+                        lambda data, rule, minutes: h15 if minutes == 15 else h30)
+    def fake_ema(values, n):
+        return pd.Series(np.linspace(100, 120, len(values)), index=values.index)
+    monkeypatch.setattr(Indicators, "ema", staticmethod(fake_ema))
+    monkeypatch.setattr(Indicators, "atr",
+                        staticmethod(lambda high, low, close, n: pd.Series(2.0, index=close.index)))
+    setup = strategy.analyze(frame)
+    assert setup.signal == Signal.LONG
+    assert setup.entry_price == 102
+    assert setup.stop_loss == 99
+    assert setup.take_profit == 108
+    assert setup.confidence == 0.70
+    frame.loc[frame.index[-1], "close"] = 100.0
+    assert strategy.analyze(frame).signal == Signal.HOLD
+
+def test_new_mtf_strategy_registry_and_paper_selection():
+    cfg = BotConfig()
+    cfg.strategy.active_strategy = "mtf_30m_trend_15m_setup_5m_entry"
+    strategy = get_strategy(cfg)
+    assert isinstance(strategy, Mtf30m15m5mPaperStrategy)
+
+
+def test_new_mtf_strategy_rejects_live_mode():
+    cfg = BotConfig()
+    cfg.mode = "live"
+    with pytest.raises(ValueError, match="paper-only"):
+        Mtf30m15m5mPaperStrategy(cfg)

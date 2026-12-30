@@ -422,6 +422,81 @@ class MtfTrendPullbackStrategy(BaseStrategy):
         return TradeSetup(Signal.HOLD)
 
 
+class Mtf30m15m5mPaperStrategy(BaseStrategy):
+    """Paper-only 30m trend, 15m pullback setup and completed 5m trigger.
+
+    The returned confidence is a fixed rule-ranking score, not a calibrated
+    win probability. This rule does not change leverage or bypass risk limits.
+    """
+    lookback_bars = 720
+    HTF_EMA = 20
+    SLOPE_BARS = 3
+    ATR_N = 14
+    SL_ATR = 1.5
+    TARGET_R = 2.0
+    MIN_TREND_BARS = 25
+    MIN_SETUP_BARS = 24
+
+    def __init__(self, config):
+        super().__init__(config)
+        if getattr(config, "mode", "paper") != "paper":
+            raise ValueError("mtf_30m_trend_15m_setup_5m_entry is paper-only")
+        self.name = "mtf_30m_trend_15m_setup_5m_entry"
+
+    def analyze(self, df: pd.DataFrame) -> TradeSetup:
+        if len(df) < 30 or not isinstance(df.index, pd.DatetimeIndex):
+            return TradeSetup(Signal.HOLD)
+        five = df.sort_index()
+        fifteen = completed_bars(five, "15min", 15)
+        thirty = completed_bars(five, "30min", 30)
+        if len(fifteen) < self.MIN_SETUP_BARS or len(thirty) < self.MIN_TREND_BARS:
+            return TradeSetup(Signal.HOLD)
+
+        ema30 = Indicators.ema(thirty["close"], self.HTF_EMA)
+        e_now = float(ema30.iloc[-1])
+        e_prior = float(ema30.iloc[-1 - self.SLOPE_BARS])
+        c30 = float(thirty["close"].iloc[-1])
+        trend = 1 if c30 > e_now and e_now > e_prior else (
+            -1 if c30 < e_now and e_now < e_prior else 0)
+        if not trend:
+            return TradeSetup(Signal.HOLD)
+
+        ema15 = Indicators.ema(fifteen["close"], self.HTF_EMA)
+        recent = fifteen.iloc[-4:]
+        recent_ema = ema15.iloc[-4:]
+        if trend == 1:
+            setup_ok = bool(((recent["low"] <= recent_ema) &
+                             (recent["close"] > recent_ema)).any())
+        else:
+            setup_ok = bool(((recent["high"] >= recent_ema) &
+                             (recent["close"] < recent_ema)).any())
+        if not setup_ok:
+            return TradeSetup(Signal.HOLD)
+
+        if "ema_fast" not in five:
+            return TradeSetup(Signal.HOLD)
+        prev, last = five.iloc[-2], five.iloc[-1]
+        if not np.isfinite([prev["ema_fast"], last["ema_fast"], last["close"]]).all():
+            return TradeSetup(Signal.HOLD)
+        triggered = ((trend == 1 and prev["close"] <= prev["ema_fast"] and
+                      last["close"] > last["ema_fast"]) or
+                     (trend == -1 and prev["close"] >= prev["ema_fast"] and
+                      last["close"] < last["ema_fast"]))
+        if not triggered:
+            return TradeSetup(Signal.HOLD)
+
+        atr15 = float(Indicators.atr(fifteen["high"], fifteen["low"],
+                                    fifteen["close"], self.ATR_N).iloc[-1])
+        entry = float(last["close"])
+        if not np.isfinite(atr15) or atr15 <= 0 or not np.isfinite(entry) or entry <= 0:
+            return TradeSetup(Signal.HOLD)
+        risk = self.SL_ATR * atr15
+        if trend == 1:
+            return TradeSetup(Signal.LONG, entry, entry-risk,
+                              entry+self.TARGET_R*risk, 0.70, self.name)
+        return TradeSetup(Signal.SHORT, entry, entry+risk,
+                          entry-self.TARGET_R*risk, 0.70, self.name)
+
 def get_strategy(config) -> BaseStrategy:
     name = config.strategy.active_strategy
     if name.startswith("candidate:"):
@@ -451,6 +526,7 @@ def get_strategy(config) -> BaseStrategy:
             flow_provider = provider_from_environment(enabled=True)
         return TrendSrProbStrategy(config, flow_provider=flow_provider)
     strategies = {
+        "mtf_30m_trend_15m_setup_5m_entry": Mtf30m15m5mPaperStrategy,
         "mtf_trend_pullback": MtfTrendPullbackStrategy,
         "ema_rsi_atr": EmaRsiAtrStrategy,
         "momentum_scalper": MomentumScalperStrategy,

@@ -25,6 +25,7 @@ def test_registry_contains_all_registered_strategy_classes():
     assert set(STRATEGIES) == {
         "ema_rsi_atr", "momentum_scalper", "grid_scalper", "orderbook_imbalance",
         "kairi_disparity", "crypto_laggard", "combined", "mtf_trend_pullback",
+        "mtf_30m_trend_15m_setup_5m_entry",
     }
 
 
@@ -175,7 +176,7 @@ def test_multi_selection_preview_is_paper_only_and_reports_matrix():
         "--max-gross-exposure-pct", "1.5", "--max-open-positions", "1", "--show-config",
     ], environ={})
     summary = main.effective_config_summary(cfg)
-    assert len(summary["SELECTED STRATEGIES"]) == 8
+    assert len(summary["SELECTED STRATEGIES"]) == 9
     assert "5m" in summary["SELECTED TIMEFRAMES"]
     assert not summary["TIMEFRAME STRATEGY COMPATIBILITY"]["mtf_trend_pullback"]["1m"]["compatible"]
     assert summary["REAL ORDER EXECUTION"] == "DISABLED"
@@ -193,7 +194,7 @@ def test_multi_strategy_mode_is_rejected_for_live_execution():
 
 
 def test_full_strategy_timeframe_matrix_is_explicit_and_keeps_genuine_combinations():
-    assert len(STRATEGIES) == 8
+    assert len(STRATEGIES) == 9
     all_timeframes = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h",
                       "6h", "8h", "12h", "1d", "1w", "1M")
     assert len(all_timeframes) == 14
@@ -204,6 +205,7 @@ def test_full_strategy_timeframe_matrix_is_explicit_and_keeps_genuine_combinatio
     assert "1m" in STRATEGIES["grid_scalper"].supported_timeframes
     assert "1d" not in STRATEGIES["grid_scalper"].supported_timeframes
     assert STRATEGIES["mtf_trend_pullback"].supported_timeframes == ("5m",)
+    assert STRATEGIES["mtf_30m_trend_15m_setup_5m_entry"].supported_timeframes == ("5m",)
 
 
 def test_unsupported_timeframe_is_skipped_with_reason_not_raised(monkeypatch):
