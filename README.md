@@ -88,6 +88,10 @@ The tests use mocked HTTP responses. They make no CoinLobster calls and need no 
 - **Open positions and drawdown:** mark-to-market and completed-bar checks are available in accounting/replay paths. Missing marks should block the affected research sizing path, but marks are not continuous tick-level risk. Final open positions and intrabar extremes remain simulation limitations.
 - **Liquidation:** D08 uses direction-aware linear-contract math and cost/funding assumptions. The estimate does not reproduce KuCoin’s maintenance tiers, contract rounding, mark/index behavior, exact funding settlement, liquidation fees, or execution engine. It is not an exchange liquidation quote.
 
+## Hermes and local Evolve model
+
+Hermes is attached to the paper-research review folder and uses a small local Qwen model through Ollama. Evolve can explicitly call that same model using its Ollama-native loopback adapter; no hosted API key is needed. Configuration is in the ignored, mode-600 evolve/.llm_env file. evolve/.llm_env.example has the non-secret example. This does not start Evolve automatically, connect it to trade execution, or allow it to edit the running strategy. Generated candidates still require the existing evaluation and validation gates. A proposal model is not a probability calibration model.
+
 ## Multi-timeframe paper strategy
 
 The optional mtf_30m_trend_15m_setup_5m_entry strategy evaluates the completed 30-minute EMA trend, looks for a completed 15-minute pullback-and-recovery setup, then waits for a completed 5-minute EMA reclaim before proposing an entry. Its initial stop is 1.5 times 15-minute ATR and its target is 2R. It is selected explicitly in paper mode; it does not replace the default strategy or the existing trend_sr_prob model.

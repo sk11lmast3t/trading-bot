@@ -6,6 +6,7 @@ import json
 import os
 import re
 import urllib.request
+from urllib.parse import urlparse
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from io import StringIO
@@ -35,14 +36,21 @@ def _read_llm_file(path=LLM_ENV_PATH):
 def llm_config(path=LLM_ENV_PATH, environ=None):
     file_values = _read_llm_file(path)
     environ = os.environ if environ is None else environ
-    key = file_values.get("LLM_API_KEY")
-    if not key:
+    api_style = file_values.get("LLM_API_STYLE", "openai").strip().lower()
+    if api_style not in {"openai", "ollama-native"}:
+        raise RuntimeError("LLM_API_STYLE must be openai or ollama-native")
+    key = file_values.get("LLM_API_KEY", "")
+    if api_style == "openai" and not key:
         raise RuntimeError("LLM_API_KEY must be set only in evolve/.llm_env")
     base_url = environ.get("LLM_BASE_URL") or file_values.get("LLM_BASE_URL")
     model = environ.get("LLM_MODEL") or file_values.get("LLM_MODEL")
     if not base_url or not model:
         raise RuntimeError("Set LLM_BASE_URL and LLM_MODEL in the environment or evolve/.llm_env")
-    return {"base_url": base_url.rstrip("/"), "model": model, "api_key": key}
+    base_url = base_url.rstrip("/")
+    if api_style == "ollama-native" and urlparse(base_url).hostname not in {
+            "localhost", "127.0.0.1", "::1"}:
+        raise RuntimeError("ollama-native is restricted to a loopback URL")
+    return {"base_url": base_url, "model": model, "api_key": key, "api_style": api_style}
 
 
 def _search_months(data_dir=None):
@@ -245,19 +253,45 @@ def estimate_tokens(text):
 
 
 def _http_complete(config, prompt, max_tokens, timeout=90):
-    url = config["base_url"]
-    if not url.endswith("/chat/completions"):
-        url += "/chat/completions"
-    payload = {"model": config["model"], "messages": [{"role": "user", "content": prompt}],
-               "temperature": 0.2, "max_tokens": int(max_tokens)}
+    api_style = config.get("api_style", "openai")
+    if api_style == "ollama-native":
+        url = config["base_url"]
+        if not url.endswith("/api/chat"):
+            url += "/api/chat"
+        payload = {
+            "model": config["model"],
+            "messages": [{"role": "user", "content": prompt}],
+            "think": False,
+            "stream": False,
+            "options": {"temperature": 0.2, "num_predict": int(max_tokens)},
+        }
+        headers = {"Content-Type": "application/json"}
+    else:
+        url = config["base_url"]
+        if not url.endswith("/chat/completions"):
+            url += "/chat/completions"
+        payload = {"model": config["model"], "messages": [{"role": "user", "content": prompt}],
+                   "temperature": 0.2, "max_tokens": int(max_tokens)}
+        headers = {"Authorization": "Bearer " + config["api_key"],
+                   "Content-Type": "application/json"}
     request = urllib.request.Request(
-        url, data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": "Bearer " + config["api_key"],
-                 "Content-Type": "application/json"}, method="POST",
+        url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST",
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         body = json.loads(response.read().decode("utf-8"))
-    return body["choices"][0]["message"]["content"], body.get("usage", {})
+    if api_style == "ollama-native":
+        text = body.get("message", {}).get("content", "")
+        usage = {
+            "prompt_tokens": body.get("prompt_eval_count", 0),
+            "completion_tokens": body.get("eval_count", 0),
+            "total_tokens": body.get("prompt_eval_count", 0) + body.get("eval_count", 0),
+        }
+    else:
+        text = body["choices"][0]["message"]["content"]
+        usage = body.get("usage", {})
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError("LLM returned an empty completion")
+    return text, usage
 
 
 def _extract_code(text):

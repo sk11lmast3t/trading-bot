@@ -314,3 +314,65 @@ def test_cycle_rejects_oversized_idea_file_before_any_llm_call(tmp_path, monkeyp
 
     with pytest.raises(ValueError, match="longer than"):
         evolve_cli.main(["cycle", "--max-candidates", "1", "--idea-file", str(big)])
+
+
+def test_ollama_native_config_is_local_and_needs_no_api_key(tmp_path, monkeypatch):
+    env_file = tmp_path / ".llm_env"
+    env_file.write_text(
+        "LLM_API_STYLE=ollama-native\n"
+        "LLM_BASE_URL=http://127.0.0.1:11434\n"
+        "LLM_MODEL=qwen3.5:2b-hermes-64k\n",
+        encoding="utf-8",
+    )
+    cfg = propose.llm_config(str(env_file), {})
+    assert cfg["api_style"] == "ollama-native"
+    assert cfg["api_key"] == ""
+    assert cfg["model"] == "qwen3.5:2b-hermes-64k"
+
+    env_file.write_text(
+        "LLM_API_STYLE=ollama-native\n"
+        "LLM_BASE_URL=https://remote.example\n"
+        "LLM_MODEL=fake\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="loopback URL"):
+        propose.llm_config(str(env_file), {})
+
+
+def test_ollama_native_completion_uses_nonthinking_local_api(tmp_path, monkeypatch):
+    import json
+    from io import BytesIO
+
+    env_file = tmp_path / ".llm_env"
+    env_file.write_text(
+        "LLM_API_STYLE=ollama-native\n"
+        "LLM_BASE_URL=http://localhost:11434\n"
+        "LLM_MODEL=qwen3.5:2b-hermes-64k\n",
+        encoding="utf-8",
+    )
+    seen = {}
+    class Response:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+        def read(self):
+            return json.dumps({
+                "message": {"content": "candidate idea"},
+                "prompt_eval_count": 10, "eval_count": 4,
+            }).encode()
+
+    def fake_urlopen(request, timeout):
+        seen["url"] = request.full_url
+        seen["payload"] = json.loads(request.data)
+        seen["authorization"] = request.get_header("Authorization")
+        return Response()
+
+    monkeypatch.setattr(propose.urllib.request, "urlopen", fake_urlopen)
+    text, usage = propose._http_complete(propose.llm_config(str(env_file), {}),
+                                         "prompt", 128)
+    assert text == "candidate idea"
+    assert usage["total_tokens"] == 14
+    assert seen["url"] == "http://localhost:11434/api/chat"
+    assert seen["payload"]["think"] is False
+    assert seen["authorization"] is None
