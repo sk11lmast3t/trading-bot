@@ -267,7 +267,7 @@ def main(argv=None):
     w(f"Search months {months[0][0]:%Y-%m} .. {months[-1][0]:%Y-%m}; test months start at index "
       f"{args.first_test_month}. Validation and holdout not loaded.")
     w(f"Costs: fee {costs.fee} per side, slippage {costs.slippage}. Liquidation assumes isolated "
-      f"margin, maintenance margin rate {args.mmr:.3%}. Whale flow: neutral stub (untested).")
+      f"margin, maintenance margin rate {args.mmr:.3%}.")
     w("")
     w("SIGNAL FUNNEL")
     for k, v in counts.items():

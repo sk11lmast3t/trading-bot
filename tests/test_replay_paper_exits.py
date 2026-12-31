@@ -10,7 +10,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import fetch_trend_sr_history as F  # noqa: E402
 import replay_paper_exits as R  # noqa: E402
 from core.trend_sr_prob import LogisticModel  # noqa: E402
-from core.trend_sr_whale_proxy import VolumeShockWhaleFlow  # noqa: E402
 
 
 def synth(seed, n=288 * 150, start="2026-01-01"):
@@ -25,35 +24,7 @@ def synth(seed, n=288 * 150, start="2026-01-01"):
     return pd.DataFrame({"open": o, "high": h, "low": l, "close": c, "volume": v}, index=idx)
 
 
-# ------------------------------------------------------------------ whale proxy
-def test_whale_proxy_is_lookahead_safe_and_signed():
-    df = synth(3, n=288 * 20)
-    base = VolumeShockWhaleFlow({"X": df})
-    t = pd.Timestamp("2026-01-15 12:00")
-    ref = base.signal("X", t)
-    # destroy everything that opens at or after t: the score at t must not change
-    cut = df[df.index < t].copy()
-    mutated = pd.concat([cut, df[df.index >= t] * 0.0 + 1.0])
-    assert VolumeShockWhaleFlow({"X": cut}).signal("X", t) == ref
-    assert VolumeShockWhaleFlow({"X": mutated}).signal("X", t) == ref
-
-
-def test_whale_proxy_direction_and_scale():
-    df = synth(4, n=288 * 12)
-    hour = pd.Timestamp("2026-01-10 06:00")
-    for up in (True, False):
-        d = df.copy()
-        m = (d.index >= hour) & (d.index < hour + pd.Timedelta("1h"))
-        d.loc[m, "volume"] = d["volume"].max() * 50
-        d.loc[m, "open"] = 100.0
-        d.loc[m, "close"] = 101.0 if up else 99.0
-        s = VolumeShockWhaleFlow({"X": d}).signal("X", hour + pd.Timedelta("1h"))
-        assert s == (1.0 if up else -1.0)
-    assert VolumeShockWhaleFlow({"X": df}).signal("Y", hour) is None
-    assert VolumeShockWhaleFlow({"X": df}).signal("X", df.index[10]) is None   # no baseline yet
-
-
-def test_a_constant_zero_whale_column_gets_exactly_zero_weight():
+def test_reserved_legacy_model_feature_stays_neutral():
     rng = np.random.default_rng(0)
     X = rng.normal(size=(400, 4))
     X[:, -1] = 0.0
@@ -258,7 +229,7 @@ def test_train_then_replay_end_to_end(history, tmp_path):
     syms = ["AAA", "BBB", "CCC"]
     model = str(tmp_path / "m_none.json")
     R.main(["train", "--data", history, "--symbols", *syms, "--train-start", "2026-02-10",
-            "--train-end", "2026-04-10", "--whale", "none", "--out", model])
+            "--train-end", "2026-04-10", "--out", model])
     with pytest.raises(SystemExit):                       # refuses to overwrite
         R.main(["train", "--data", history, "--symbols", *syms, "--train-start", "2026-02-10",
                 "--train-end", "2026-04-10", "--out", model])
@@ -275,17 +246,15 @@ def test_train_then_replay_end_to_end(history, tmp_path):
         R.main(common + ["--start", "2026-04-20", "--end", "2026-05-25", "--label", "c"])
 
 
-def test_replay_is_deterministic_and_whale_model_needs_whale_flag(history, tmp_path):
+def test_replay_is_deterministic_without_external_flow_inputs(history, tmp_path):
     syms = ["AAA", "BBB"]
-    model = str(tmp_path / "m_w.json")
+    model = str(tmp_path / "m.json")
     R.main(["train", "--data", history, "--symbols", *syms, "--train-start", "2026-02-10",
-            "--train-end", "2026-04-10", "--whale", "volume_shock", "--out", model])
+            "--train-end", "2026-04-10", "--out", model])
     base = ["replay", "--data", history, "--symbols", *syms, "--model", model, "--start", "2026-04-20",
             "--end", "2026-05-25", "--mode", "model"]
-    with pytest.raises(SystemExit):
-        R.main(base + ["--out", str(tmp_path / "x"), "--whale", "none"])
-    R.main(base + ["--out", str(tmp_path / "a"), "--whale", "volume_shock"])
-    R.main(base + ["--out", str(tmp_path / "b"), "--whale", "volume_shock"])
+    R.main(base + ["--out", str(tmp_path / "a")])
+    R.main(base + ["--out", str(tmp_path / "b")])
     a = pd.read_csv(tmp_path / "a" / "run_model_trades.csv")
     b = pd.read_csv(tmp_path / "b" / "run_model_trades.csv")
     pd.testing.assert_frame_equal(a, b)

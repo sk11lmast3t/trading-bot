@@ -12,8 +12,8 @@ scripts/train_trend_sr_prob.py from the SEARCH partition only. If the file is
 missing or does not match FEATURES, construction fails and nothing trades.
 
 Run with --timeframe 5m and --hold-minutes 4320 (72h, the backtest's max hold),
-otherwise the engine's default 30-minute time exit applies. The whale feature is
-always neutral here: analyze(df) has no symbol, and no whale data is wired in.
+otherwise the engine's default 30-minute time exit applies. Its legacy final
+model input is permanently neutral to preserve saved artifact dimensions.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ import pandas as pd
 from core.strategies import BaseStrategy, Signal, TradeSetup
 from core.htf_context import compute_htf_context
 from core.trend_sr_prob import (
-    FEATURES, STRATEGY_FEATURE_VERSION, Costs, LogisticModel, NeutralWhaleFlow, Params,
+    FEATURES, STRATEGY_FEATURE_VERSION, Costs, LogisticModel, Params,
     expected_value, generate_samples,
 )
 
@@ -91,7 +91,9 @@ def load_model(path: str) -> LogisticModel:
     recorded_digest = (data.get("meta") or {}).get("model_sha256")
     if recorded_digest is not None and recorded_digest != _model_digest(data):
         raise ValueError("model artifact hash does not match its contents")
-    if list(data.get("features", [])) != list(FEATURES):
+    artifact_features = list(data.get("features", []))
+    legacy_features = [*FEATURES[:-1], "whale"]
+    if artifact_features not in (list(FEATURES), legacy_features):
         raise ValueError("model file features do not match core.trend_sr_prob.FEATURES")
     model = LogisticModel()
     model.base_rate = float(data["base_rate"])
@@ -115,7 +117,7 @@ def load_model(path: str) -> LogisticModel:
     return model
 
 
-def latest_setup_sample(df5: pd.DataFrame, params: Params, costs: Costs, whale=None, *, asof=None):
+def latest_setup_sample(df5: pd.DataFrame, params: Params, costs: Costs, *, asof=None):
     """(sample, reason). `sample` is the generate_samples() record for the newest
     completed 1h bar, or None with the reason no setup was produced."""
     idx = pd.DatetimeIndex(df5.index)
@@ -139,7 +141,7 @@ def latest_setup_sample(df5: pd.DataFrame, params: Params, costs: Costs, whale=N
     if not context.valid:
         return None, "invalid_htf_context"
     samples, _ = generate_samples(
-        base, "", params, costs, whale or NeutralWhaleFlow(),
+        base, "", params, costs,
         start=t_end, end=t_end + pd.Timedelta("1s"),
         htf_context=context, live_decision=True)
     if not samples:

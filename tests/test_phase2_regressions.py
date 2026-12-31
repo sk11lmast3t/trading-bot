@@ -15,9 +15,6 @@ from core.htf_context import compute_htf_context
 from core.replay_accounting import (
     ReplayAccountingConfig, constrain_liquidation_plan, liquidation_price, mark_price_at,
 )
-from core.trend_sr_prob import WhaleFlow
-from core.trend_sr_whale_proxy import VolumeShockWhaleFlow, _score_series
-from core.whale_flow import VolumeShockWhaleProvider, volume_shock_scores
 from scripts.fetch_trend_sr_history import ensure_isolated, file_name
 from scripts import coverage_report
 
@@ -212,21 +209,6 @@ def test_coverage_missing_partial_and_invalid_files(tmp_path):
     assert coverage.coverage_for_file(file).status == "invalid_history"
     file.write_text("wrong\n1\n")
     assert coverage.coverage_for_file(file).status == "invalid_history"
-
-
-def test_proxy_api_and_complete_hours():
-    idx = pd.date_range("2026-01-01", periods=12 * 60, freq="5min", tz="UTC")
-    rng = np.random.default_rng(7)
-    frame = pd.DataFrame({"open": 100., "close": 101., "volume": rng.uniform(1, 5, len(idx))}, index=idx)
-    flow = VolumeShockWhaleFlow({"X": frame})
-    assert isinstance(flow, WhaleFlow) and isinstance(flow, VolumeShockWhaleProvider)
-    expected = volume_shock_scores(frame)
-    pd.testing.assert_series_equal(_score_series(frame, 168, 2, 6, 48).dropna(), expected)
-    assert flow.signal("X", expected.index[-1].tz_localize("UTC")) == expected.iloc[-1]
-    broken = frame.drop(idx[-3])
-    assert VolumeShockWhaleFlow({"X": broken}).signal("X", idx[-1].floor("h") + pd.Timedelta("1h")) is None
-    duplicate = pd.concat([frame, frame.iloc[-1:]])
-    pd.testing.assert_series_equal(volume_shock_scores(duplicate), expected)
 
 
 @pytest.mark.parametrize("value", [True, 1.5, "2", 0])

@@ -531,11 +531,7 @@ def get_strategy(config) -> BaseStrategy:
         if config.mode != "paper":
             raise ValueError("trend_sr_prob is registered for paper mode only")
         from core.trend_sr_live import TrendSrProbStrategy
-        flow_provider = None
-        if getattr(config.strategy, "coinlobster_enabled", False):
-            from core.coinlobster_provider import provider_from_environment
-            flow_provider = provider_from_environment(enabled=True)
-        return TrendSrProbStrategy(config, flow_provider=flow_provider)
+        return TrendSrProbStrategy(config)
     if name in {"liquidity_sweep_reversal", "breakout_retest_continuation"}:
         from core.liquidity_engines import (
             BreakoutRetestContinuationStrategy, LiquiditySweepReversalStrategy,

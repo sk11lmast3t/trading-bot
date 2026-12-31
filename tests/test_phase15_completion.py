@@ -4,36 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 import pytest
 
-from core.market_flow import MarketFlowProvider, Observation
 from core.research_provenance import research_identity
 from core.trend_sr_prob import Costs, Params, run_portfolio
 from evolve.ledger import append_entry, reserve_holdout
-
-
-def observations():
-    t = pd.Timestamp("2026-01-01 12:00")
-    return t, [
-        Observation("X", t, "exchange trades", "trades",
-                    dict(buy_usd=80, sell_usd=20, largest_trade_usd=30,
-                         period_usd=100, impact_bps=2), "observed"),
-        Observation("X", t, "exchange book", "book",
-                    dict(bid_depth_usd=75, ask_depth_usd=25), "observed"),
-        Observation("X", t, "chain", "transfer", dict(usd=2e6), "observed",
-                    ("No position direction is visible",)),
-    ]
-
-
-def test_flow_requires_fresh_matching_executions_and_depth():
-    t, obs = observations()
-    provider = MarketFlowProvider(obs, absolute_threshold_usd=20)
-    assert provider.signal_detail("X", t).value == pytest.approx(0.55)
-    assert provider.signal_detail("Y", t).value is None
-    assert provider.signal_detail("X", t - pd.Timedelta(seconds=1)).value is None
-    assert provider.signal_detail("X", t + pd.Timedelta(minutes=6)).value is None
-    assert MarketFlowProvider(obs[2:]).signal_detail("X", t).value is None
-    assert MarketFlowProvider(obs, absolute_threshold_usd=2e6).signal_detail("X", t).value is None
-    conflicting = [obs[0], replace(obs[1], values=dict(bid_depth_usd=25, ask_depth_usd=75))]
-    assert MarketFlowProvider(conflicting).signal_detail("X", t).value is None
 
 
 def test_open_loss_halts_new_portfolio_entries():

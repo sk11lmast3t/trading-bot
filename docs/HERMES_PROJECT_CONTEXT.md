@@ -7,7 +7,7 @@ This repository is an existing cryptocurrency bot with offline research, paper s
 - The default strategy remains controlled by config/settings.py; do not switch it implicitly.
 - trend_sr_prob is a separate paper-only strategy whose saved model belongs to an older completed-hour decision definition. Do not reuse that model for different entry timing or call its output validated for a new strategy.
 - mtf_30m_trend_15m_setup_5m_entry is an explicit paper-only deterministic rule: completed 30m trend -> completed 15m pullback/recovery -> completed 5m EMA reclaim. Its 0.70 score is not a probability. Sizing stays under existing portfolio, stop-risk, margin and exposure limits.
-- CoinLobster is optional read-only radar analytics. It is not individual trade execution or wallet attribution. Whale activity on small Solana assets needs a separate verified source and is not part of this strategy.
+- Whale tracking and CoinLobster adapters have been removed from the codebase and paper runtime. The saved probability-model schema retains one permanently zero-valued legacy feature slot for artifact compatibility.
 - Evolve is separate from Hermes chat and is only invoked explicitly. Its local proposer can use the Qwen 2B Ollama model through the loopback-only native API configuration in the ignored evolve/.llm_env file. Candidate source still passes the existing import, worker, coverage, chronological split and promotion gates. Evolve does not retrain calibrated probabilities from paper trades automatically and does not modify the running bot.
 
 ## Review workflow

@@ -65,7 +65,6 @@ from core.trend_sr_prob import (STRATEGY_FEATURE_VERSION, Costs, LogisticModel, 
                                 generate_samples, non_target_expectation)  # noqa: E402
 from core.research_data import complete_samples, load_research_window  # noqa: E402
 from core.trend_sr_sizing import plan_entry  # noqa: E402
-from core.trend_sr_whale_proxy import VolumeShockWhaleFlow  # noqa: E402
 from scripts.fetch_trend_sr_history import ensure_isolated  # noqa: E402
 
 BAR = pd.Timedelta("5min")
@@ -96,10 +95,6 @@ def base_of(symbol: str) -> str:
 
 def load_frames(data_dir: str, symbols, start, end, *, search_only=False) -> dict:
     return load_research_window(ensure_isolated(data_dir), symbols, start, end, search_only=search_only)
-
-
-def make_whale(kind: str, frames: dict):
-    return VolumeShockWhaleFlow(frames) if kind == "volume_shock" else None
 
 
 # --------------------------------------------------------------------------- config / engine harness
@@ -283,10 +278,10 @@ class ExitReplayer:
 
 
 # --------------------------------------------------------------------------- portfolio replay
-def collect_samples(frames, whale, params, costs, start, end):
+def collect_samples(frames, params, costs, start, end):
     out = []
     for sym, df in sorted(frames.items()):
-        samples, _ = generate_samples(df, sym, params, costs, whale=whale, start=start, end=end)
+        samples, _ = generate_samples(df, sym, params, costs, start=start, end=end)
         out += samples
     out.sort(key=lambda s: (s["decision_time"], s["symbol"]))
     return out
@@ -566,9 +561,8 @@ def cmd_train(args):
     if start >= end:
         raise SystemExit("--train-start must be before --train-end")
     frames = load_research_window(ensure_isolated(args.data), args.symbols, start, end, search_only=True)
-    whale = make_whale(args.whale, frames)
     params, costs = Params(), Costs()
-    pool = complete_samples(collect_samples(frames, whale, params, costs, start, end), end, params)
+    pool = complete_samples(collect_samples(frames, params, costs, start, end), end, params)
     if not pool:
         raise SystemExit("no setups in the training window")
     X = np.array([s["features"] for s in pool], float)
@@ -577,12 +571,12 @@ def cmd_train(args):
     non_target_r = non_target_expectation(pool)
     if not model.fitted or non_target_r is None:
         raise ValueError("Insufficient training outcomes for a fitted model")
-    meta = {"kind": "replay_research", "whale": args.whale, "train_start": str(start), "train_end": str(end),
+    meta = {"kind": "replay_research", "train_start": str(start), "train_end": str(end),
             "symbols": sorted(frames), "n_samples": int(len(y)), "hit_rate": float(y.mean()),
             "non_target_r": non_target_r, "feature_version": STRATEGY_FEATURE_VERSION}
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     save_model(model, out, meta)
-    print(f"setups={len(y)} hit rate={y.mean():.3f} fitted={model.fitted} whale={args.whale}")
+    print(f"setups={len(y)} hit rate={y.mean():.3f} fitted={model.fitted}")
     print(f"saved {out} (window {start} -> {end}). The live model file was not touched.")
 
 
@@ -596,8 +590,6 @@ def check_model_window(meta, args, start):
     if pd.Timestamp(meta["train_end"]) + EMBARGO > start:
         raise SystemExit(f"replay start {start} is inside the training window + 120h embargo "
                          f"(train_end {meta['train_end']}). Pick a later --start.")
-    if meta.get("whale") != args.whale:
-        raise SystemExit(f"model was trained with whale={meta.get('whale')} but --whale {args.whale}")
 
 
 @contextlib.contextmanager
@@ -642,11 +634,10 @@ def _replay(args):
     check_model_window(meta, args, start)
     if meta.get("feature_version") != STRATEGY_FEATURE_VERSION or not np.isfinite(meta.get("non_target_r", np.nan)):
         raise ValueError("Model lacks compatible outcome metadata")
-    whale = make_whale(args.whale, frames)
     params, costs = Params(), Costs()
     cfg = build_config(args)
     replayer = ExitReplayer(cfg)
-    samples = complete_samples(collect_samples(frames, whale, params, costs, start, end), end, params)
+    samples = complete_samples(collect_samples(frames, params, costs, start, end), end, params)
     if not samples:
         raise SystemExit("no setups in the replay window (check data coverage and dates)")
     X = np.array([s["features"] for s in samples], float)
@@ -707,7 +698,6 @@ def parser():
     t.add_argument("--symbols", nargs="+", required=True)
     t.add_argument("--train-start", required=True)
     t.add_argument("--train-end", required=True)
-    t.add_argument("--whale", choices=["none", "volume_shock"], default="none")
     t.add_argument("--out", required=True)
     r = sub.add_parser("replay", help="bar-by-bar replay with the paper engine's exits")
     r.add_argument("--data", required=True)
@@ -718,7 +708,6 @@ def parser():
     r.add_argument("--out", required=True)
     r.add_argument("--label", default="run")
     r.add_argument("--mode", choices=["model", "random", "all"], default="all")
-    r.add_argument("--whale", choices=["none", "volume_shock"], default="none")
     r.add_argument("--capital", type=float, default=50.0)
     r.add_argument("--early-exit-r", type=float, default=1.0)
     r.add_argument("--stagnation-hours", type=float, default=6.0)
