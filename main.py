@@ -76,7 +76,7 @@ def audit(symbol, side, qty, price, order_id, action='send'):
 
 
 DECISION_FIELDS = [
-    "ts", "symbol", "strategy", "timeframe", "signal", "intended_entry", "sl", "tp",
+    "trade_id", "ts", "symbol", "strategy", "timeframe", "signal", "intended_entry", "sl", "tp",
     "status", "fill_price", "fee", "slippage", "exit_price", "exit_reason",
     "hold_minutes", "net_pnl", "balance_after", "quantity", "notional",
     "atr_1h_pct", "ema20_1h_slope_sign", "ema20_1h_slope_pct", "trend_30m",
@@ -84,7 +84,7 @@ DECISION_FIELDS = [
     "rv_24h_bucket", "mfe_bps", "mae_bps", "bars_held", "planned_sl_bps",
     "planned_tp_bps", "r_multiple", "entry_fill_diff_bps",
     "intended_exit", "trigger_level", "exit_fill_diff_bps", "fee_bps", "slippage_bps", "close_source",
-    "signal_confidence", "gross_reward_pct", "round_trip_cost_pct",
+    "signal_confidence", "setup_metadata", "gross_reward_pct", "round_trip_cost_pct",
     "expected_net_reward_pct", "minimum_expected_net_reward_pct",
     "gross_pnl", "win_probability", "probability_lower_bound",
     "historical_sample_size", "break_even_probability", "expected_value_after_costs",
@@ -651,6 +651,10 @@ class UnifiedCryptoBot:
                 "tp": setup.take_profit,
                 "balance_after": self.risk_manager.current_balance,
                 "signal_confidence": setup.confidence,
+                "setup_metadata": json.dumps(
+                    getattr(setup, "metadata", {}) or {}, sort_keys=True,
+                    separators=(",", ":"), allow_nan=False,
+                ),
             }
             if not strategy_engine:
                 decision.update(self._decision_context(symbol, completed_bar, df))
@@ -996,6 +1000,8 @@ class UnifiedCryptoBot:
             observed_entry_fee = _order_fee(entry_order)
             notional_value = fill_price * filled_amount
             journal_notional = observed_entry_fill * filled_amount
+            trade_id = uuid.uuid4().hex
+            decision["trade_id"] = trade_id
             if self.config.mode != "live":
                 fee_rate = (self.config.backtest.maker_fee if entry_mode == "maker"
                             else self.config.backtest.taker_fee)
@@ -1011,6 +1017,7 @@ class UnifiedCryptoBot:
                     "signal": setup.signal.value,
                     "adaptive_plan": adaptive_plan,
                     "selected_leverage": selected_leverage,
+                    "trade_id": trade_id,
                 }
                 self.paper_trade_meta = meta
 
@@ -1021,6 +1028,7 @@ class UnifiedCryptoBot:
                     symbol, side, filled_amount, fill_price, setup.take_profit,
                     setup.stop_loss, setup.strategy_name,
                     entry_time=getattr(self, "clock", datetime.now)().isoformat(),
+                    trade_id=trade_id,
                 )
             else:
                 self.risk_manager.register_position(
@@ -1033,6 +1041,7 @@ class UnifiedCryptoBot:
                     setup.stop_loss, setup.strategy_name,
                     entry_time=getattr(self, "clock", datetime.now)().isoformat(),
                     leverage=selected_leverage, margin=actual_margin,
+                    trade_id=trade_id,
                 )
             self.risk_manager.update_position_price(symbol, fill_price)
             self.position_entry_cycle[symbol] = self.cycle_count
@@ -1355,9 +1364,71 @@ class UnifiedCryptoBot:
         adaptive_estimate = plan.get("estimate") if isinstance(plan, dict) else None
         if self.config.mode == "live":
             self.risk_manager.record_trade(pnl, symbol)
-            state.record_trade(pnl, symbol, reason)
+            state.record_trade(
+                pnl, symbol, reason,
+                trade_id=(decision_context.get("trade_id") if decision_context else None),
+            )
         else:
             net_return = pnl / (entry * contracts) if entry * contracts else None
+            trade_id = (meta.get("trade_id") or
+                        (decision_context.get("trade_id") if decision_context else None))
+            if not trade_id:
+                identity = "|".join((str(symbol), str(entry),
+                                     str(meta.get("entry_time", "")),
+                                     str(decision_context.get("ts", "") if decision_context else "")))
+                trade_id = uuid.uuid5(uuid.NAMESPACE_URL, identity).hex
+            context_fields = (
+                "atr_1h_pct", "ema20_1h_slope_sign", "ema20_1h_slope_pct",
+                "trend_30m", "rsi_5m", "ema_distance_atr_5m", "hour_utc",
+                "day_of_week_utc", "rv_24h_bucket", "strategy_skip_reasons",
+                "signal_confidence", "setup_metadata", "gross_reward_pct", "round_trip_cost_pct",
+                "expected_net_reward_pct", "win_probability", "probability_lower_bound",
+                "historical_sample_size", "break_even_probability",
+                "expected_value_after_costs", "selected_leverage", "planned_stop_loss_risk",
+            )
+            review_context = {}
+            for key in context_fields:
+                value = decision_context.get(key) if isinstance(decision_context, dict) else None
+                if isinstance(value, (str, bool, int)) or value is None:
+                    review_context[key] = value
+                else:
+                    review_context[key] = _finite_float(value)
+            snapshot_entry_time = (decision_context.get("entry_time")
+                                   if isinstance(decision_context, dict) else meta.get("entry_time"))
+            if hasattr(snapshot_entry_time, "isoformat"):
+                snapshot_entry_time = snapshot_entry_time.isoformat()
+            review_snapshot = {
+                "schema_version": 1,
+                "trade_id": trade_id,
+                "session_id": getattr(self.config, "paper_session_id", None),
+                "symbol": str(symbol),
+                "strategy": str(meta.get("strategy", "")),
+                "direction": str(side).upper(),
+                "entry_time": snapshot_entry_time,
+                "exit_time": self._clock_utc().isoformat(),
+                "entry_price": float(entry),
+                "exit_price": float(journal_exit_fill),
+                "stop_loss": _positive_float(targets.get("sl")),
+                "take_profit": _positive_float(targets.get("tp")),
+                "quantity": float(contracts),
+                "notional": float(entry * contracts),
+                "selected_leverage": _positive_float(meta.get("selected_leverage")) or 1.0,
+                "exit_reason": str(reason),
+                "gross_pnl": float(gross_pnl),
+                "net_pnl": float(pnl),
+                "fees": float(decision_fee),
+                "slippage": float(decision_slippage),
+                "funding_cost": float(funding_cost),
+                "hold_minutes": float(hold_minutes or 0.0),
+                "mfe_bps": _finite_float(decision_context.get("mfe_bps")) if isinstance(decision_context, dict) else None,
+                "mae_bps": _finite_float(decision_context.get("mae_bps")) if isinstance(decision_context, dict) else None,
+                "bars_held": _finite_float(decision_context.get("bars_held")) if isinstance(decision_context, dict) else None,
+                "r_multiple": (_finite_float(pnl / (abs(entry - float(targets["sl"])) * contracts))
+                               if (_positive_float(targets.get("sl")) and contracts and
+                                   abs(entry - float(targets["sl"])) > 0) else None),
+                "context": review_context,
+                "analysis_kind": "observed_trade_snapshot_not_causal_explanation",
+            }
             self.risk_manager.record_trade(
                 pnl, symbol, strategy=meta.get("strategy", ""), net_return=net_return,
                 selected_leverage=meta.get("selected_leverage", 1.0),
@@ -1379,6 +1450,8 @@ class UnifiedCryptoBot:
                 slippage=decision_slippage,
                 gross_pnl=gross_pnl,
                 oos_validated=bool(adaptive_estimate is not None),
+                trade_id=trade_id,
+                review_snapshot=review_snapshot,
             )
             state.close_position(symbol)
         if decision_context:
@@ -2526,6 +2599,7 @@ class UnifiedCryptoBot:
                     "strategy": strategy,
                     "signal": signal,
                     "selected_leverage": leverage,
+                    "trade_id": journal.get("trade_id") or pos.get("trade_id"),
                     "adaptive_plan": None,
                 }
             except Exception as exc:
@@ -2954,10 +3028,15 @@ def build_config_from_args(argv=None, environ=None):
                         help="Slippage as a fraction of notional (default: 0.0003)")
     parser.add_argument("--long-only", action="store_true", help="Skip SHORT signals")
     parser.add_argument("--trend-sr-sizing", action="store_true",
-                        help="Paper only, opt-in, off by default: for --strategy trend_sr_prob size each "
-                             "entry by win probability (risk 0.25%%-1%%) with leverage 7x-30x capped so "
-                             "the stop stays inside the liquidation distance. Notional cap = "
-                             "--max-position-notional-pct (default 0.40 with this flag).")
+                        help="Paper only, opt-in, off by default: for --strategy trend_sr_prob size entries "
+                             "from model probability (65%%-70%% band), 15x-20x leverage and up to 40%% "
+                             "portfolio margin. Stop-risk is capped at 10%% and liquidation checks apply.")
+    parser.add_argument("--trend-sr-min-leverage", type=float, default=15.0,
+                        help="With --trend-sr-sizing: minimum requested leverage (default 15x).")
+    parser.add_argument("--trend-sr-max-leverage", type=float, default=20.0,
+                        help="With --trend-sr-sizing: maximum requested leverage (default 20x).")
+    parser.add_argument("--trend-sr-margin-allocation-pct", type=float, default=0.40,
+                        help="With --trend-sr-sizing: total portfolio margin cap (default 40%%).")
     parser.add_argument("--trend-sr-early-exit-r", type=float, default=None,
                         help="Paper only, opt-in, off by default (needs --trend-sr-sizing): close a "
                              "trend_sr_prob trade early once its net PnL after entry+exit fees, slippage "
@@ -3185,11 +3264,24 @@ def build_config_from_args(argv=None, environ=None):
                              "or --scale-size-by-rr.")
         if cfg.execution.entry_mode != "market":
             raise SystemExit("--trend-sr-sizing supports market entries only.")
+        if (not math.isfinite(args.trend_sr_min_leverage) or
+                not math.isfinite(args.trend_sr_max_leverage) or
+                not 15.0 <= args.trend_sr_min_leverage <= args.trend_sr_max_leverage <= 20.0):
+            raise SystemExit("Trend/SR leverage must satisfy 15 <= min <= max <= 20.")
+        if (not math.isfinite(args.trend_sr_margin_allocation_pct) or
+                not 0 < args.trend_sr_margin_allocation_pct <= 0.40):
+            raise SystemExit("Trend/SR margin allocation must be in (0, 0.40].")
         cfg.trend_sr_sizing.enabled = True
+        cfg.trend_sr_sizing.lev_min = float(args.trend_sr_min_leverage)
+        cfg.trend_sr_sizing.lev_max = float(args.trend_sr_max_leverage)
+        cfg.trend_sr_sizing.max_margin_allocation_pct = float(args.trend_sr_margin_allocation_pct)
+        cfg.trend_sr_sizing.max_gross_exposure_pct = (
+            cfg.trend_sr_sizing.max_margin_allocation_pct * cfg.trend_sr_sizing.lev_max)
         if args.max_position_notional_pct is None:
-            for field_name in ("max_position_size_pct", "max_position_per_symbol_pct",
-                               "max_portfolio_heat_pct"):
-                setattr(cfg.risk, field_name, 0.40)
+            # This is the notional ceiling implied by the margin cap and max leverage.
+            cfg.risk.max_position_size_pct = cfg.trend_sr_sizing.max_gross_exposure_pct
+            cfg.risk.max_position_per_symbol_pct = cfg.trend_sr_sizing.max_gross_exposure_pct
+            cfg.risk.max_portfolio_heat_pct = cfg.trend_sr_sizing.max_gross_exposure_pct
 
     if args.max_position_notional_pct is not None:
         pct = args.max_position_notional_pct
@@ -3302,6 +3394,18 @@ def build_config_from_args(argv=None, environ=None):
 
 def effective_config_summary(cfg):
     pct = cfg.risk.max_position_size_pct
+    effective_margin_pct = (cfg.trend_sr_sizing.max_margin_allocation_pct
+                            if getattr(cfg.trend_sr_sizing, "enabled", False)
+                            else cfg.adaptive_leverage.max_margin_allocation_pct)
+    effective_gross_pct = (cfg.trend_sr_sizing.max_gross_exposure_pct
+                           if getattr(cfg.trend_sr_sizing, "enabled", False)
+                           else cfg.adaptive_leverage.max_gross_exposure_pct)
+    effective_min_leverage = (cfg.trend_sr_sizing.lev_min
+                              if getattr(cfg.trend_sr_sizing, "enabled", False)
+                              else cfg.adaptive_leverage.min_leverage)
+    effective_max_leverage = (cfg.trend_sr_sizing.lev_max
+                              if getattr(cfg.trend_sr_sizing, "enabled", False)
+                              else cfg.adaptive_leverage.max_leverage)
     strategies = getattr(cfg, "strategy_names", None) or [cfg.strategy.active_strategy]
     timeframes = getattr(cfg, "timeframes", None) or [cfg.scalping.timeframe]
     matrix = {}
@@ -3355,19 +3459,23 @@ def effective_config_summary(cfg):
         "TIMEFRAME WARNINGS": list(getattr(cfg, "timeframe_warnings", [])),
         "AUTO SCAN": bool(cfg.scalping.scan_all_coins),
         "MAX OPEN POSITIONS": int(cfg.risk.max_open_positions),
-        "STOP RISK BUDGET": float(cfg.scalping.initial_capital * cfg.risk.risk_per_trade),
-        "STOP RISK BUDGET PCT": float(cfg.risk.risk_per_trade) * 100.0,
+        "STOP RISK BUDGET": float(cfg.scalping.initial_capital * (
+            cfg.trend_sr_sizing.max_stop_risk_pct if getattr(cfg.trend_sr_sizing, "enabled", False)
+            else cfg.risk.risk_per_trade)),
+        "STOP RISK BUDGET PCT": float((
+            cfg.trend_sr_sizing.max_stop_risk_pct if getattr(cfg.trend_sr_sizing, "enabled", False)
+            else cfg.risk.risk_per_trade) * 100.0),
         "MAX POSITION NOTIONAL": float(cfg.scalping.initial_capital * pct),
         "MAX POSITION NOTIONAL PCT": float(pct),
         "LEVERAGE": float(cfg.scalping.leverage),
         "ADAPTIVE LEVERAGE": bool(cfg.adaptive_leverage.enabled),
-        "MIN LEVERAGE": float(cfg.adaptive_leverage.min_leverage),
-        "MAX LEVERAGE": float(cfg.adaptive_leverage.max_leverage),
-        "REQUESTED MAX LEVERAGE": float(getattr(cfg.adaptive_leverage, "requested_max_leverage", None) or cfg.adaptive_leverage.max_leverage),
-        "MAX MARGIN ALLOCATION": float(cfg.scalping.initial_capital * cfg.adaptive_leverage.max_margin_allocation_pct),
-        "MAX MARGIN ALLOCATION PCT": float(cfg.adaptive_leverage.max_margin_allocation_pct),
-        "MAX GROSS EXPOSURE": float(cfg.scalping.initial_capital * cfg.adaptive_leverage.max_gross_exposure_pct),
-        "MAX GROSS EXPOSURE PCT": float(cfg.adaptive_leverage.max_gross_exposure_pct),
+        "MIN LEVERAGE": float(effective_min_leverage),
+        "MAX LEVERAGE": float(effective_max_leverage),
+        "REQUESTED MAX LEVERAGE": float(getattr(cfg.adaptive_leverage, "requested_max_leverage", None) or effective_max_leverage),
+        "MAX MARGIN ALLOCATION": float(cfg.scalping.initial_capital * effective_margin_pct),
+        "MAX MARGIN ALLOCATION PCT": float(effective_margin_pct),
+        "MAX GROSS EXPOSURE": float(cfg.scalping.initial_capital * effective_gross_pct),
+        "MAX GROSS EXPOSURE PCT": float(effective_gross_pct),
         "MIN OOS TRADES": int(cfg.adaptive_leverage.min_oos_trades),
         "REAL ORDER EXECUTION": "DISABLED" if cfg.mode == "paper" else "ENABLED",
         "MAX CYCLES": getattr(cfg, "max_cycles", None),
@@ -3386,6 +3494,8 @@ def effective_config_summary(cfg):
             "leverage": f"{t.lev_min:g}x to {t.lev_max:g}x by probability, capped per trade at "
                         f"1/(stop + maintenance {cfg.adaptive_leverage.maintenance_margin_rate:.1%} "
                         f"+ buffer {t.liquidation_buffer:.1%})",
+            "portfolio margin cap": f"{t.max_margin_allocation_pct:.0%} (${cfg.scalping.initial_capital * t.max_margin_allocation_pct:.2f})",
+            "maximum notional at leverage ceiling": f"${cfg.scalping.initial_capital * t.max_margin_allocation_pct * t.lev_max:.2f}",
             "notional cap (% of equity)": float(cfg.risk.max_position_size_pct),
             "max margin allocation": float(t.max_margin_allocation_pct),
             "early profit exit": (f"closes once net PnL after all costs >= {t.early_exit_r:g}R "

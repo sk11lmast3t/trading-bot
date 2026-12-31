@@ -723,14 +723,16 @@ class PaperExchange:
         if reason is None:
             max_pct = float(getattr(self.config.risk, 'max_position_size_pct', 1.0))
             max_pct_allowed = (min(float(adaptive.max_gross_exposure_pct), 1.50)
-                               if adaptive_enabled else 1.0)
+                               if adaptive_enabled else
+                               min(float(trend_sr.max_gross_exposure_pct), 8.0)
+                               if trend_enabled else 1.0)
             if not math.isfinite(max_pct) or not 0 < max_pct <= max_pct_allowed:
                 reason = "Paper position notional cap is outside the configured exposure limit"
             elif not adaptive_enabled and float(self.config.scalping.leverage) != 1.0:
                 reason = "Adaptive leverage is disabled; paper mode requires exactly 1x leverage"
             elif not math.isfinite(leverage) or leverage < 1.0:
                 reason = "Paper leverage must be finite and at least 1x"
-            elif trend_enabled and not 1.0 <= leverage <= float(trend_sr.lev_max):
+            elif trend_enabled and not float(trend_sr.lev_min) <= leverage <= float(trend_sr.lev_max):
                 reason = "Paper leverage is outside the trend_sr_sizing range"
             elif not adaptive_enabled and not trend_enabled and leverage != 1.0:
                 reason = "Adaptive leverage is disabled; paper orders require 1x"

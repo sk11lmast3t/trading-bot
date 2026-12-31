@@ -675,14 +675,20 @@ class RiskManager:
         total = active_risk + candidate
         if not math.isfinite(total):
             return False, "aggregate stop risk is not finite", float("inf")
-        risk_pct = finite_float(self.rc.risk_per_trade)
+        trend_sr = getattr(self.config, "trend_sr_sizing", None)
+        if trend_sr is not None and getattr(trend_sr, "enabled", False):
+            risk_pct = finite_float(getattr(trend_sr, "max_stop_risk_pct", None))
+            risk_ceiling = 0.10
+        else:
+            risk_pct = finite_float(self.rc.risk_per_trade)
+            risk_ceiling = 0.01
         if risk_pct is None or risk_pct <= 0:
             return False, "stop-risk budget is not finite and positive", float("inf")
-        budget = self.current_equity() * min(risk_pct, 0.01)
+        budget = self.current_equity() * min(risk_pct, risk_ceiling)
         if not math.isfinite(budget) or budget <= 0:
             return False, "stop-risk budget is not finite and positive", float("inf")
         if total > budget + max(1e-9, budget * 1e-9):
-            return False, f"aggregate stop risk ${total:.6f} exceeds 1% budget ${budget:.6f}", total
+            return False, f"aggregate stop risk ${total:.6f} exceeds {risk_ceiling:.0%} budget ${budget:.6f}", total
         return True, "OK", total
 
     def record_trade(self, pnl: float, symbol: str = "", trade_time: Optional[datetime] = None,
@@ -797,7 +803,11 @@ class RiskManager:
         # The aggregate margin-allocation cap applies whether or not adaptive
         # leverage is enabled; disabling adaptive mode must not silently raise
         # the allocation ceiling to 100% of equity.
-        margin_pct = finite_float(getattr(adaptive, 'max_margin_allocation_pct', None))
+        trend_sr = getattr(self.config, 'trend_sr_sizing', None)
+        if trend_sr is not None and getattr(trend_sr, 'enabled', False):
+            margin_pct = finite_float(getattr(trend_sr, 'max_margin_allocation_pct', None))
+        else:
+            margin_pct = finite_float(getattr(adaptive, 'max_margin_allocation_pct', None))
         if margin_pct is None:
             margin_pct = 0.50
         margin_pct = min(max(margin_pct, 0.0), 1.0)
@@ -806,10 +816,16 @@ class RiskManager:
         available_margin = min(available_account_equity, remaining_margin_capacity)
         leverage_values = [finite_float(t.get('selected_leverage')) or 1.0
                            for t in self.trade_log]
-        risk_per_trade = finite_float(self.rc.risk_per_trade)
+        trend_sr = getattr(self.config, "trend_sr_sizing", None)
+        if trend_sr is not None and getattr(trend_sr, "enabled", False):
+            risk_per_trade = finite_float(getattr(trend_sr, "max_stop_risk_pct", None))
+            risk_ceiling = 0.10
+        else:
+            risk_per_trade = finite_float(self.rc.risk_per_trade)
+            risk_ceiling = 0.01
         if risk_per_trade is None:
             risk_per_trade = 0.0
-        risk_per_trade = min(max(risk_per_trade, 0.0), 0.01)
+        risk_per_trade = min(max(risk_per_trade, 0.0), risk_ceiling)
         stop_risk_budget = (current_equity * risk_per_trade
                             if math.isfinite(current_equity) else 0.0)
         return {

@@ -64,6 +64,10 @@ COINLOBSTER_POLL_INTERVAL_SECONDS=3600
 COINLOBSTER_MAX_AGE_SECONDS=7200
 COINLOBSTER_BILLING_CYCLE_ID=
 COINLOBSTER_BUDGET_PATH=
+
+# Optional separate local-Qwen paper trade-review worker (no exchange/API key is used by this worker)
+PAPER_REVIEW_MODEL=qwen3.5:2b-hermes-64k
+PAPER_REVIEW_BASE_URL=http://127.0.0.1:11434
 ```
 
 Set `COINLOBSTER_API_KEY` only in a local secret store or ignored `.env`; never put it in source, reports, command output, or test fixtures. If a key is exposed, revoke it in the CoinLobster account and create a replacement. `COINLOBSTER_SOURCE=public` sends no key and reserves zero credits. The authenticated radar path sends the key only as an HTTPS Bearer header and reserves the documented 30-credit request cost before sending. The local reservation ledger defaults under `%LOCALAPPDATA%\rea-coinlobster\credit-ledger.json` on Windows. It records endpoint, request time, status, and reserved credits without storing headers or response bodies. Timeouts and unknown outcomes remain reserved conservatively. `HTTP 402` permanently blocks that configured billing-cycle ID. The cycle ID is not auto-reset; update it manually only after confirming the account billing-date refill. The local ceiling can be lowered but cannot be raised above 250.
@@ -90,7 +94,9 @@ The tests use mocked HTTP responses. They make no CoinLobster calls and need no 
 
 ## Hermes and local Evolve model
 
-Hermes is attached to the paper-research review folder and uses a small local Qwen model through Ollama. Evolve can explicitly call that same model using its Ollama-native loopback adapter; no hosted API key is needed. Configuration is in the ignored, mode-600 evolve/.llm_env file. evolve/.llm_env.example has the non-secret example. This does not start Evolve automatically, connect it to trade execution, or allow it to edit the running strategy. Generated candidates still require the existing evaluation and validation gates. A proposal model is not a probability calibration model.
+The repository does not contain or verify a Hermes runtime, Hermes MCP server, or Hermes attachment to an external folder. Those external VPS components were reported by the user but were not inspected from this workspace. Evolve has an optional local Ollama proposal adapter in its existing research workflow; it requires explicit invocation and is separate from trading execution. A proposal model is not a probability calibration model.
+
+Paper trade closes create a content-hashed immutable SQLite snapshot and one idempotent local review job in the same database transaction. The optional Qwen worker reads a narrow snapshot whitelist, connects only to loopback Ollama, and has no exchange/order tools. Configure `PAPER_REVIEW_MODEL` and optionally `PAPER_REVIEW_BASE_URL`; run one queued review with `python -B -m core.trade_review_worker --once`, or run the separate worker with `python -B -m core.trade_review_worker`. Failed/ambiguous jobs remain visible in SQLite; delivery is not claimed exactly once at the model-call level. The worker is not started by the trading process, and Hermes/MCP integration is not implemented by this worker.
 
 ## Multi-timeframe paper strategy
 
@@ -98,7 +104,11 @@ The optional mtf_30m_trend_15m_setup_5m_entry strategy evaluates the completed 3
 
 The returned 0.70 value is a fixed rule-ranking score, not a calibrated 70% win probability. It does not increase leverage. Existing portfolio, stop-risk, margin and exposure caps continue to govern the paper order. This strategy has regression tests for the three-stage gate and completed higher-timeframe aggregation, but it has not been trained or evaluated as a probability model and has no claim of profitability. Small Solana-token discovery remains a separate integration and is not supplied by this strategy.
 
-Two additional **research-only, paper-only** rules are available through the multi-strategy registry: `liquidity_sweep_reversal` and `breakout_retest_continuation`. They derive estimated 1h support/resistance zones from confirmed OHLCV swing clusters, use completed 4h regime and 15m setup context, and require a 5m entry confirmation. The sweep rule looks for a failed move through a zone; the breakout rule looks for an accepted breakout and retest. These are deterministic rules, not whale observations or calibrated probabilities. Their fixed 0.50 values are ranking scores. They do not configure leverage, and they have not been evaluated on independent historical partitions. They do not implement prior day/week levels, on-chain flows, exchange trade prints, or actual resting stop data. The engines reject live-mode configuration.
+`--trend-sr-sizing` is a separate opt-in for `trend_sr_prob`, whose setup confidence comes from its compatible model. It rejects model probabilities below 65%, maps 15x at 65% to 20x at 70%, and scales its stop-risk budget from 7.5% to 10% across that band. Its total portfolio margin cap is 40% of current equity, so it scales to $40 on $100 and $400 on $1,000. Wider stops, costs, existing exposure, and the estimated liquidation boundary can reduce size or reject a trade. This high-risk profile is paper-only; the normal 1% stop-risk profile remains in effect when the option is off. It does not apply to `mtf_30m_trend_15m_setup_5m_entry`, because that rule's 0.70 is not a calibrated probability. Config preview (does not start a run): `python main.py --mode paper --exchange kucoinfutures --strategy trend_sr_prob --timeframe 5m --symbols BTC/USDT ETH/USDT SOL/USDT --capital 100 --trend-sr-sizing --show-config`.
+
+Two additional **research-only, paper-only** rules are available through the multi-strategy registry: `liquidity_sweep_reversal` and `breakout_retest_continuation`. They derive estimated 1h support/resistance zones from confirmed OHLCV swings and equal-level clusters, plus prior UTC day/week highs and lows only when the source bucket is complete. They use completed 4h regime and 15m setup context, and require a 5m entry confirmation. The sweep rule looks for a failed move through a zone; the breakout rule looks for an accepted breakout and retest. These are deterministic rules, not whale observations or calibrated probabilities. Their fixed 0.50 values are ranking scores. They do not configure leverage, and they have not been evaluated on independent historical partitions. They do not use on-chain flows, exchange trade prints, or actual resting stop data. The engines reject live-mode configuration.
+
+`core/dual_probability.py` provides an offline research API for separate engine/direction logistic models with chronological training, calibration, a purged search tail and frozen validation evaluation. Input rows must carry pre-entry feature timestamps and post-entry target/stop outcome labels. LLM hypothesis records are rejected. This module is not connected to paper sizing: there are no qualifying historical samples or validation results for the new engines, so their trade score remains a fixed ranking value and leverage remains governed by existing caps.
 
 When the single-strategy MTF path returns HOLD, `strategy_skip_reasons` records its gate reason in the decision CSV. The multi-strategy engine keeps the reason with the strategy/timeframe label. This makes skipped setups inspectable; it does not relax any entry gate.
 
@@ -113,6 +123,7 @@ Verify CLI symbol/config syntax with python main.py --help before starting a run
 - `exchange.py`: CCXT connector and paper exchange, public candle/order-book access, paper order simulation.
 - `strategies.py`, `strategy_engine.py`, `indicators.py`: strategy definitions, registry, timeframe/entry gates, shared indicators.
 - `liquidity_engines.py`: separate experimental sweep/reversal and breakout/retest research rules, built from confirmed OHLCV swing zones.
+- `dual_probability.py`: offline, chronological engine/direction-specific target-first calibration; not wired to execution or leverage.
 - `trend_sr_prob.py`: strategy features, event/zone logic, linear PnL, trade outcome simulation, probability model, and research portfolio simulator.
 - `trend_sr_live.py`: paper-only model loading, strict input bridge, current setup, executable quote checks, and HOLD diagnostics.
 - `htf_context.py`: strict completed-candle 1h/4h/1d aggregation from 5m data; the `trend_sr_prob` paper path consumes its frames.
@@ -121,9 +132,10 @@ Verify CLI symbol/config syntax with python main.py --help before starting a run
 - `data_coverage.py`, `research_data.py`, `research_provenance.py`: historical coverage, chronological windows, snapshots, and new research metadata.
 - `market_flow.py`, `whale_flow.py`, `coinlobster_provider.py`, `trend_sr_whale_proxy.py`: typed supplied market observations, optional disabled CoinLobster radar analytics, and explicitly labeled offline proxies; no default live feed.
 - `feedback_outbox.py`: local locked journal and ambiguous-delivery handling; no production sender is configured.
+- `trade_review_worker.py`: separate loopback-only Ollama worker for immutable paper-trade snapshots; never imported by the execution path.
 - `hold_diagnostics.py`: offline summaries of recorded HOLD/skip outcomes.
 - `backtester.py`, `walk_forward.py`: generic exploratory frame/cache interfaces plus validated formal entry points.
-- `state.py`: SQLite persistence for bot positions, trades, and results.
+- `state.py`: SQLite positions/trades plus immutable trade snapshots and idempotent review jobs.
 
 ### `evolve/`
 
@@ -170,7 +182,7 @@ Defaults are in `config/settings.py`. The main dataclasses and notable defaults 
 | Strategy | `active_strategy="ema_rsi_atr"`; GRU filter off. |
 | Risk | 1% risk per trade; 3% daily loss; 5% drawdown; 5 consecutive losses; 3 open positions; 30-minute hold cap; trailing and breakeven enabled. |
 | Adaptive leverage | Disabled; 1x–3x when explicitly enabled; 100 minimum historical OOS trades. |
-| Trend/SR sizing | Disabled; 0.25% base risk, 1% max risk, 7x–30x requested leverage bounds, 0.3% liquidation buffer. Paper-only. |
+| Trend/SR sizing | Disabled unless explicitly selected for `trend_sr_prob`; 7.5% base stop-risk rising to 10% at high model probability, 15x–20x probability-scaled leverage, and up to 40% portfolio margin with a 0.3% liquidation buffer. Paper-only and intentionally high-risk. |
 | Execution | Market entry default; maker-only default flag; max estimated slippage 0.3%; paper partial/rejection chances are simulation settings. |
 | Backtest | 0.04% maker, 0.06% taker, 0.05% slippage, zero funding by default. |
 | Bot mode | `paper` by default; `timeframes=["5m"]`; optional strategy/timeframe selections are in `BotConfig`. |

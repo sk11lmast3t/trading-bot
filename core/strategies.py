@@ -28,7 +28,7 @@ class TradeSetup:
     def __init__(self, signal: Signal, entry_price: float = 0.0,
                  stop_loss: float = 0.0, take_profit: float = 0.0,
                  confidence: float = 0.0, strategy_name: str = "",
-                 diagnostic_reason: str = ""):
+                 diagnostic_reason: str = "", metadata: dict | None = None):
         self.signal = signal
         self.entry_price = entry_price
         self.stop_loss = stop_loss
@@ -36,6 +36,7 @@ class TradeSetup:
         self.confidence = confidence
         self.strategy_name = strategy_name
         self.diagnostic_reason = str(diagnostic_reason or "")
+        self.metadata = dict(metadata or {})
 
 
 class BaseStrategy:

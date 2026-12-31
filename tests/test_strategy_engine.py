@@ -163,14 +163,14 @@ def test_conflicting_candidate_directions_are_rejected(monkeypatch):
             pass
 
         def analyze(self, frame):
-            return TradeSetup(Signal.LONG, 100, 98, 104, 0.8, "long")
+            return TradeSetup(Signal.LONG, 100, 98, 102, 0.70, "long")
 
     class Short:
         def __init__(self, config):
             pass
 
         def analyze(self, frame):
-            return TradeSetup(Signal.SHORT, 100, 102, 96, 0.79, "short")
+            return TradeSetup(Signal.SHORT, 100, 102, 98, 0.80, "short")
 
     monkeypatch.setitem(STRATEGIES, "fixture_long", StrategyInfo("fixture_long", Long, (), 1, "long"))
     monkeypatch.setitem(STRATEGIES, "fixture_short", StrategyInfo("fixture_short", Short, (), 1, "short"))
@@ -184,6 +184,8 @@ def test_conflicting_candidate_directions_are_rejected(monkeypatch):
     setup, _, _, _ = engine.evaluate(
         Exchange(), "BTC/USDT", now=pd.Timestamp("2026-01-01 03:20"))
     assert setup.signal == Signal.HOLD
+    assert setup.diagnostic_reason.startswith("conflicting_long_short_setups:")
+    assert set(engine.last_skip_reasons["BTC/USDT"]) == {"fixture_long@5m", "fixture_short@5m"}
 
 
 def test_multi_selection_preview_is_paper_only_and_reports_matrix():

@@ -163,6 +163,9 @@ def test_take_profit_net_pnl_is_gross_minus_fees_and_entry_slippage(tmp_path, mo
     assert kwargs["gross_pnl"] == pytest.approx(10.0)
     assert kwargs["fees"] == pytest.approx(0.05 + 110.0 * 0.0005)
     assert kwargs["slippage"] == pytest.approx(0.03)  # no exit slippage on a TP
+    assert kwargs["review_snapshot"]["net_pnl"] == pytest.approx(net)
+    assert kwargs["trade_id"] == kwargs["review_snapshot"]["trade_id"]
+    assert kwargs["review_snapshot"]["analysis_kind"] == "observed_trade_snapshot_not_causal_explanation"
 
 
 def test_short_take_profit_net_pnl_is_positive_and_exit_slippage_is_zero(tmp_path, monkeypatch):

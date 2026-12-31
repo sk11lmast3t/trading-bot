@@ -1,5 +1,7 @@
 import argparse
 import json
+import hashlib
+import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -53,7 +55,8 @@ def _init(conn):
         entry_time TEXT,
         status TEXT,
         leverage REAL NOT NULL DEFAULT 1.0,
-        margin REAL NOT NULL DEFAULT 0.0
+        margin REAL NOT NULL DEFAULT 0.0,
+        trade_id TEXT
     );
     CREATE TABLE IF NOT EXISTS trades (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,7 +77,8 @@ def _init(conn):
         funding_cost REAL,
         fees REAL NOT NULL DEFAULT 0.0,
         slippage REAL NOT NULL DEFAULT 0.0,
-        oos_validated INTEGER NOT NULL DEFAULT 0
+        oos_validated INTEGER NOT NULL DEFAULT 0,
+        trade_id TEXT
     );
     CREATE TABLE IF NOT EXISTS risk_state (
         key TEXT PRIMARY KEY,
@@ -86,11 +90,29 @@ def _init(conn):
         type TEXT,
         payload TEXT
     );
+    CREATE TABLE IF NOT EXISTS trade_snapshots (
+        trade_id TEXT PRIMARY KEY,
+        snapshot_json TEXT NOT NULL,
+        snapshot_sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS trade_review_jobs (
+        trade_id TEXT PRIMARY KEY REFERENCES trade_snapshots(trade_id),
+        status TEXT NOT NULL CHECK(status IN ('pending','processing','completed','failed','analysis_unknown')),
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+        worker_id TEXT,
+        lease_until TEXT,
+        report_json TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
     """)
     migrations = {
         "positions": {
             "leverage": "REAL NOT NULL DEFAULT 1.0",
             "margin": "REAL NOT NULL DEFAULT 0.0",
+            "trade_id": "TEXT",
         },
         "trades": {
             "strategy": "TEXT", "notional": "REAL", "net_return": "REAL",
@@ -101,6 +123,7 @@ def _init(conn):
             "required_margin": "REAL", "funding_cost": "REAL",
             "fees": "REAL NOT NULL DEFAULT 0.0", "slippage": "REAL NOT NULL DEFAULT 0.0",
             "oos_validated": "INTEGER NOT NULL DEFAULT 0",
+            "trade_id": "TEXT",
         },
     }
     for table, columns in migrations.items():
@@ -108,18 +131,30 @@ def _init(conn):
         for column, declaration in columns.items():
             if column not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS trades_trade_id_uq ON trades(trade_id)")
+    conn.executescript("""
+    CREATE TRIGGER IF NOT EXISTS trade_snapshot_no_update
+    BEFORE UPDATE ON trade_snapshots BEGIN
+        SELECT RAISE(ABORT, 'trade snapshots are immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trade_snapshot_no_delete
+    BEFORE DELETE ON trade_snapshots BEGIN
+        SELECT RAISE(ABORT, 'trade snapshots are immutable');
+    END;
+    """)
     conn.commit()
 
 
 def save_position_at_entry(symbol, side, size, entry_price, tp, sl, strategy,
-                           entry_time=None, status="open", leverage=1.0, margin=0.0):
+                           entry_time=None, status="open", leverage=1.0, margin=0.0,
+                           trade_id=None):
     if entry_time is None:
         entry_time = _utcnow_naive().isoformat()
     conn = _conn()
     try:
         conn.execute(
-            "INSERT INTO positions (symbol, side, size, entry_price, tp, sl, strategy, entry_time, status, leverage, margin) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (symbol, side, size, entry_price, tp, sl, strategy, entry_time, status, leverage, margin),
+            "INSERT INTO positions (symbol, side, size, entry_price, tp, sl, strategy, entry_time, status, leverage, margin, trade_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (symbol, side, size, entry_price, tp, sl, strategy, entry_time, status, leverage, margin, trade_id),
         )
         conn.commit()
     finally:
@@ -140,24 +175,210 @@ def record_trade(pnl, symbol, exit_reason, exit_time=None, *, strategy="", notio
                  probability_lower_bound=None, break_even_probability=None,
                  expected_value=None, selected_leverage=1.0, required_margin=None,
                  funding_cost=0.0, fees=0.0, slippage=0.0, gross_pnl=None,
-                 oos_validated=False):
+                 oos_validated=False, trade_id=None, review_snapshot=None):
+    if trade_id is not None and (not isinstance(trade_id, str) or not trade_id.strip()):
+        raise ValueError("trade_id must be a non-empty string")
+    if review_snapshot is not None:
+        if trade_id is None or not isinstance(review_snapshot, dict):
+            raise ValueError("a review snapshot requires trade_id and a dictionary")
+        if review_snapshot.get("trade_id") != trade_id:
+            raise ValueError("review snapshot trade_id does not match trade")
+        snapshot_json = json.dumps(review_snapshot, ensure_ascii=False, sort_keys=True,
+                                   separators=(",", ":"), allow_nan=False)
+        snapshot_hash = hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest()
+    else:
+        snapshot_json = snapshot_hash = None
     if exit_time is None:
         exit_time = _utcnow_naive().isoformat()
+    now = _utcnow_naive().isoformat()
     conn = _conn()
     try:
-        conn.execute(
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute(
             """INSERT INTO trades (
                 pnl, gross_pnl, symbol, exit_reason, exit_time, strategy, notional, net_return,
                 prediction_probability, probability_lower_bound,
                 break_even_probability, expected_value, selected_leverage,
-                required_margin, funding_cost, fees, slippage, oos_validated
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                required_margin, funding_cost, fees, slippage, oos_validated, trade_id
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(trade_id) DO NOTHING""",
             (pnl, gross_pnl, symbol, exit_reason, exit_time, strategy, notional, net_return,
              prediction_probability, probability_lower_bound, break_even_probability,
              expected_value, selected_leverage, required_margin, funding_cost, fees, slippage,
-             int(bool(oos_validated))),
+             int(bool(oos_validated)), trade_id),
+        )
+        if cursor.rowcount == 0 and trade_id is not None:
+            existing = conn.execute(
+                "SELECT pnl, symbol, exit_reason, strategy FROM trades WHERE trade_id=?",
+                (trade_id,),
+            ).fetchone()
+            if (existing is None or float(existing["pnl"]) != float(pnl) or
+                    existing["symbol"] != symbol or existing["exit_reason"] != exit_reason or
+                    existing["strategy"] != strategy):
+                raise ValueError("trade_id was reused for a different closed trade")
+        if review_snapshot is not None:
+            conn.execute(
+                "INSERT OR IGNORE INTO trade_snapshots (trade_id,snapshot_json,snapshot_sha256,created_at) VALUES (?,?,?,?)",
+                (trade_id, snapshot_json, snapshot_hash, now),
+            )
+            saved = conn.execute(
+                "SELECT snapshot_sha256 FROM trade_snapshots WHERE trade_id=?", (trade_id,)
+            ).fetchone()
+            if saved is None or saved["snapshot_sha256"] != snapshot_hash:
+                raise ValueError("trade_id already has a different immutable snapshot")
+            conn.execute(
+                "INSERT OR IGNORE INTO trade_review_jobs (trade_id,status,created_at,updated_at) VALUES (?,'pending',?,?)",
+                (trade_id, now, now),
+            )
+            conn.execute(
+                "UPDATE positions SET status='closed' WHERE symbol=? AND status='open'",
+                (symbol,),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_trade_snapshot(trade_id):
+    conn = _conn()
+    try:
+        row = conn.execute(
+            "SELECT snapshot_json,snapshot_sha256 FROM trade_snapshots WHERE trade_id=?",
+            (trade_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        payload = row["snapshot_json"]
+        if hashlib.sha256(payload.encode("utf-8")).hexdigest() != row["snapshot_sha256"]:
+            raise ValueError("trade snapshot checksum mismatch")
+        return json.loads(payload)
+    finally:
+        conn.close()
+
+
+def claim_trade_review(trade_id=None, *, worker_id="local-review", lease_seconds=300,
+                       max_attempts=3):
+    """Atomically claim a pending/retryable job or recover an expired lease."""
+    if not isinstance(worker_id, str) or not worker_id.strip():
+        raise ValueError("worker_id must be non-empty")
+    lease_seconds = float(lease_seconds)
+    if not math.isfinite(lease_seconds) or lease_seconds <= 0:
+        raise ValueError("lease_seconds must be finite and positive")
+    if type(max_attempts) is not int or max_attempts < 1:
+        raise ValueError("max_attempts must be a positive integer")
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    lease_until = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
+    conn = _conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE trade_review_jobs SET status='analysis_unknown',last_error='lease expired at attempt limit',updated_at=? WHERE status='processing' AND lease_until <= ? AND attempts >= ?",
+            (now, now, max_attempts),
+        )
+        query = ("SELECT * FROM trade_review_jobs WHERE "
+                 "(status='pending' OR (status='failed' AND attempts < ?) "
+                 "OR (status='processing' AND lease_until <= ? AND attempts < ?))")
+        params = [max_attempts, now, max_attempts]
+        if trade_id is not None:
+            query += " AND trade_id=?"
+            params.append(trade_id)
+        query += " ORDER BY created_at,trade_id LIMIT 1"
+        row = conn.execute(query, params).fetchone()
+        if row is None:
+            conn.commit()
+            return None
+        conn.execute(
+            "UPDATE trade_review_jobs SET status='processing',attempts=attempts+1,worker_id=?,lease_until=?,updated_at=? WHERE trade_id=?",
+            (worker_id, lease_until, now, row["trade_id"]),
+        )
+        snap = conn.execute(
+            "SELECT snapshot_json,snapshot_sha256 FROM trade_snapshots WHERE trade_id=?",
+            (row["trade_id"],),
+        ).fetchone()
+        conn.commit()
+        if snap is None or hashlib.sha256(snap["snapshot_json"].encode()).hexdigest() != snap["snapshot_sha256"]:
+            raise ValueError("trade snapshot missing or checksum mismatch")
+        return {"trade_id": row["trade_id"], "snapshot": json.loads(snap["snapshot_json"]),
+                "snapshot_sha256": snap["snapshot_sha256"], "attempts": row["attempts"] + 1,
+                "worker_id": worker_id, "lease_until": lease_until}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def complete_trade_review(trade_id, report, *, worker_id=None):
+    """Store one idempotent structured report for an immutable trade snapshot."""
+    if not isinstance(report, dict):
+        raise ValueError("review report must be a dictionary")
+    report_json = json.dumps(report, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False)
+    now = _utcnow_naive().isoformat()
+    conn = _conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT status,report_json FROM trade_review_jobs WHERE trade_id=?",
+                           (trade_id,)).fetchone()
+        if row is None:
+            raise KeyError(trade_id)
+        if row["status"] == "completed":
+            if row["report_json"] != report_json:
+                raise ValueError("completed review cannot be replaced with a different report")
+            conn.commit()
+            return
+        if row["status"] != "processing":
+            raise ValueError("review job is not processing")
+        if worker_id is not None:
+            owner = conn.execute("SELECT worker_id FROM trade_review_jobs WHERE trade_id=?",
+                                 (trade_id,)).fetchone()["worker_id"]
+            if owner != worker_id:
+                raise ValueError("review worker no longer owns this lease")
+        conn.execute(
+            "UPDATE trade_review_jobs SET status='completed',report_json=?,last_error=NULL,lease_until=NULL,updated_at=? WHERE trade_id=?",
+            (report_json, now, trade_id),
         )
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def fail_trade_review(trade_id, error, *, retryable=False, worker_id=None):
+    status = "failed" if retryable else "analysis_unknown"
+    safe_error = str(error or "")[:240]
+    now = _utcnow_naive().isoformat()
+    conn = _conn()
+    try:
+        query = ("UPDATE trade_review_jobs SET status=?,last_error=?,lease_until=NULL,updated_at=? "
+                 "WHERE trade_id=? AND status='processing'")
+        params = [status, safe_error, now, trade_id]
+        if worker_id is not None:
+            query += " AND worker_id=?"
+            params.append(worker_id)
+        cursor = conn.execute(query, params)
+        conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError("review job was not processing")
+    finally:
+        conn.close()
+
+
+def list_trade_review_jobs(status=None):
+    conn = _conn()
+    try:
+        query = "SELECT trade_id,status,attempts,worker_id,lease_until,report_json,last_error,created_at,updated_at FROM trade_review_jobs"
+        params = []
+        if status is not None:
+            query += " WHERE status=?"
+            params.append(status)
+        query += " ORDER BY created_at,trade_id"
+        return [dict(row) for row in conn.execute(query, params).fetchall()]
     finally:
         conn.close()
 
