@@ -88,12 +88,31 @@ The tests use mocked HTTP responses. They make no CoinLobster calls and need no 
 - **Open positions and drawdown:** mark-to-market and completed-bar checks are available in accounting/replay paths. Missing marks should block the affected research sizing path, but marks are not continuous tick-level risk. Final open positions and intrabar extremes remain simulation limitations.
 - **Liquidation:** D08 uses direction-aware linear-contract math and cost/funding assumptions. The estimate does not reproduce KuCoin’s maintenance tiers, contract rounding, mark/index behavior, exact funding settlement, liquidation fees, or execution engine. It is not an exchange liquidation quote.
 
+## Hermes and local Evolve model
+
+Hermes is attached to the paper-research review folder and uses a small local Qwen model through Ollama. Evolve can explicitly call that same model using its Ollama-native loopback adapter; no hosted API key is needed. Configuration is in the ignored, mode-600 evolve/.llm_env file. evolve/.llm_env.example has the non-secret example. This does not start Evolve automatically, connect it to trade execution, or allow it to edit the running strategy. Generated candidates still require the existing evaluation and validation gates. A proposal model is not a probability calibration model.
+
+## Multi-timeframe paper strategy
+
+The optional mtf_30m_trend_15m_setup_5m_entry strategy evaluates the completed 30-minute EMA trend, looks for a completed 15-minute pullback-and-recovery setup, then waits for a completed 5-minute EMA reclaim before proposing an entry. Its initial stop is 1.5 times 15-minute ATR and its target is 2R. It is selected explicitly in paper mode; it does not replace the default strategy or the existing trend_sr_prob model.
+
+The returned 0.70 value is a fixed rule-ranking score, not a calibrated 70% win probability. It does not increase leverage. Existing portfolio, stop-risk, margin and exposure caps continue to govern the paper order. This strategy has regression tests for the three-stage gate and completed higher-timeframe aggregation, but it has not been trained or evaluated as a probability model and has no claim of profitability. Small Solana-token discovery remains a separate integration and is not supplied by this strategy.
+
+Two additional **research-only, paper-only** rules are available through the multi-strategy registry: `liquidity_sweep_reversal` and `breakout_retest_continuation`. They derive estimated 1h support/resistance zones from confirmed OHLCV swing clusters, use completed 4h regime and 15m setup context, and require a 5m entry confirmation. The sweep rule looks for a failed move through a zone; the breakout rule looks for an accepted breakout and retest. These are deterministic rules, not whale observations or calibrated probabilities. Their fixed 0.50 values are ranking scores. They do not configure leverage, and they have not been evaluated on independent historical partitions. They do not implement prior day/week levels, on-chain flows, exchange trade prints, or actual resting stop data. The engines reject live-mode configuration.
+
+When the single-strategy MTF path returns HOLD, `strategy_skip_reasons` records its gate reason in the decision CSV. The multi-strategy engine keeps the reason with the strategy/timeframe label. This makes skipped setups inspectable; it does not relax any entry gate.
+
+Preview a $100, 1x-cap paper configuration without starting a run: python main.py --mode paper --exchange kucoin --strategy mtf_30m_trend_15m_setup_5m_entry --timeframe 5m --symbols BTC/USDT ETH/USDT SOL/USDT --capital 100 --max-leverage 1 --show-config
+
+Verify CLI symbol/config syntax with python main.py --help before starting a run. Keep portfolio capital and exposure limits explicit.
+
 ## Architecture map
 
 ### `core/`
 
 - `exchange.py`: CCXT connector and paper exchange, public candle/order-book access, paper order simulation.
 - `strategies.py`, `strategy_engine.py`, `indicators.py`: strategy definitions, registry, timeframe/entry gates, shared indicators.
+- `liquidity_engines.py`: separate experimental sweep/reversal and breakout/retest research rules, built from confirmed OHLCV swing zones.
 - `trend_sr_prob.py`: strategy features, event/zone logic, linear PnL, trade outcome simulation, probability model, and research portfolio simulator.
 - `trend_sr_live.py`: paper-only model loading, strict input bridge, current setup, executable quote checks, and HOLD diagnostics.
 - `htf_context.py`: strict completed-candle 1h/4h/1d aggregation from 5m data; the `trend_sr_prob` paper path consumes its frames.

@@ -1,0 +1,4 @@
+# Local-only Ollama connection for explicit Evolve research runs.
+LLM_API_STYLE=ollama-native
+LLM_BASE_URL=http://127.0.0.1:11434
+LLM_MODEL=qwen3.5:2b-hermes-64k
