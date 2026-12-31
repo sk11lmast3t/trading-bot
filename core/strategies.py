@@ -27,13 +27,15 @@ class Signal(Enum):
 class TradeSetup:
     def __init__(self, signal: Signal, entry_price: float = 0.0,
                  stop_loss: float = 0.0, take_profit: float = 0.0,
-                 confidence: float = 0.0, strategy_name: str = ""):
+                 confidence: float = 0.0, strategy_name: str = "",
+                 diagnostic_reason: str = ""):
         self.signal = signal
         self.entry_price = entry_price
         self.stop_loss = stop_loss
         self.take_profit = take_profit
         self.confidence = confidence
         self.strategy_name = strategy_name
+        self.diagnostic_reason = str(diagnostic_reason or "")
 
 
 class BaseStrategy:
@@ -445,12 +447,14 @@ class Mtf30m15m5mPaperStrategy(BaseStrategy):
 
     def analyze(self, df: pd.DataFrame) -> TradeSetup:
         if len(df) < 30 or not isinstance(df.index, pd.DatetimeIndex):
-            return TradeSetup(Signal.HOLD)
+            return TradeSetup(Signal.HOLD, strategy_name=self.name,
+                              diagnostic_reason="insufficient_5m_history_or_invalid_index")
         five = df.sort_index()
         fifteen = completed_bars(five, "15min", 15)
         thirty = completed_bars(five, "30min", 30)
         if len(fifteen) < self.MIN_SETUP_BARS or len(thirty) < self.MIN_TREND_BARS:
-            return TradeSetup(Signal.HOLD)
+            return TradeSetup(Signal.HOLD, strategy_name=self.name,
+                              diagnostic_reason="insufficient_completed_15m_or_30m_bars")
 
         ema30 = Indicators.ema(thirty["close"], self.HTF_EMA)
         e_now = float(ema30.iloc[-1])
@@ -459,7 +463,8 @@ class Mtf30m15m5mPaperStrategy(BaseStrategy):
         trend = 1 if c30 > e_now and e_now > e_prior else (
             -1 if c30 < e_now and e_now < e_prior else 0)
         if not trend:
-            return TradeSetup(Signal.HOLD)
+            return TradeSetup(Signal.HOLD, strategy_name=self.name,
+                              diagnostic_reason="no_directional_30m_trend")
 
         ema15 = Indicators.ema(fifteen["close"], self.HTF_EMA)
         recent = fifteen.iloc[-4:]
@@ -471,25 +476,30 @@ class Mtf30m15m5mPaperStrategy(BaseStrategy):
             setup_ok = bool(((recent["high"] >= recent_ema) &
                              (recent["close"] < recent_ema)).any())
         if not setup_ok:
-            return TradeSetup(Signal.HOLD)
+            return TradeSetup(Signal.HOLD, strategy_name=self.name,
+                              diagnostic_reason="no_direction_matched_15m_pullback_recovery")
 
         if "ema_fast" not in five:
-            return TradeSetup(Signal.HOLD)
+            return TradeSetup(Signal.HOLD, strategy_name=self.name,
+                              diagnostic_reason="missing_5m_fast_ema")
         prev, last = five.iloc[-2], five.iloc[-1]
         if not np.isfinite([prev["ema_fast"], last["ema_fast"], last["close"]]).all():
-            return TradeSetup(Signal.HOLD)
+            return TradeSetup(Signal.HOLD, strategy_name=self.name,
+                              diagnostic_reason="invalid_5m_fast_ema_or_close")
         triggered = ((trend == 1 and prev["close"] <= prev["ema_fast"] and
                       last["close"] > last["ema_fast"]) or
                      (trend == -1 and prev["close"] >= prev["ema_fast"] and
                       last["close"] < last["ema_fast"]))
         if not triggered:
-            return TradeSetup(Signal.HOLD)
+            return TradeSetup(Signal.HOLD, strategy_name=self.name,
+                              diagnostic_reason="no_5m_reclaim_trigger")
 
         atr15 = float(Indicators.atr(fifteen["high"], fifteen["low"],
                                     fifteen["close"], self.ATR_N).iloc[-1])
         entry = float(last["close"])
         if not np.isfinite(atr15) or atr15 <= 0 or not np.isfinite(entry) or entry <= 0:
-            return TradeSetup(Signal.HOLD)
+            return TradeSetup(Signal.HOLD, strategy_name=self.name,
+                              diagnostic_reason="invalid_15m_atr_or_entry_price")
         risk = self.SL_ATR * atr15
         if trend == 1:
             return TradeSetup(Signal.LONG, entry, entry-risk,
@@ -525,6 +535,15 @@ def get_strategy(config) -> BaseStrategy:
             from core.coinlobster_provider import provider_from_environment
             flow_provider = provider_from_environment(enabled=True)
         return TrendSrProbStrategy(config, flow_provider=flow_provider)
+    if name in {"liquidity_sweep_reversal", "breakout_retest_continuation"}:
+        from core.liquidity_engines import (
+            BreakoutRetestContinuationStrategy, LiquiditySweepReversalStrategy,
+        )
+        engines = {
+            "liquidity_sweep_reversal": LiquiditySweepReversalStrategy,
+            "breakout_retest_continuation": BreakoutRetestContinuationStrategy,
+        }
+        return engines[name](config)
     strategies = {
         "mtf_30m_trend_15m_setup_5m_entry": Mtf30m15m5mPaperStrategy,
         "mtf_trend_pullback": MtfTrendPullbackStrategy,

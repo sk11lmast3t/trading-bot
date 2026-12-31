@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import json
 from pathlib import Path
 import pytest
 import numpy as np
@@ -721,7 +722,9 @@ def test_hold_signal_is_logged_as_a_skip(monkeypatch, tmp_path):
     bot.config = cfg
     bot.strategy = MagicMock()
     bot.strategy.lookback_bars = 300
-    bot.strategy.analyze.return_value = TradeSetup(Signal.HOLD)
+    bot.strategy.analyze.return_value = TradeSetup(
+        Signal.HOLD, strategy_name="mtf_30m_trend_15m_setup_5m_entry",
+        diagnostic_reason="no_5m_reclaim_trigger")
     bot.exchange = FakeExchange()
     bot.risk_manager = MagicMock()
     bot.risk_manager.current_balance = cfg.scalping.initial_capital
@@ -736,6 +739,9 @@ def test_hold_signal_is_logged_as_a_skip(monkeypatch, tmp_path):
     assert len(rows) == 1
     assert rows.loc[0, "signal"] == "HOLD"
     assert rows.loc[0, "status"] == "skipped:hold"
+    assert json.loads(rows.loc[0, "strategy_skip_reasons"]) == {
+        "mtf_30m_trend_15m_setup_5m_entry": "no_5m_reclaim_trigger"
+    }
 
 
 def test_paper_close_applies_net_costs_once_to_risk_manager_balance(monkeypatch, tmp_path):

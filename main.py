@@ -661,6 +661,11 @@ class UnifiedCryptoBot:
             if strategy_engine:
                 decision["strategy_skip_reasons"] = json.dumps(
                     strategy_engine.last_skip_reasons.get(symbol, {}), sort_keys=True)
+            elif getattr(setup, "diagnostic_reason", ""):
+                diagnostic_strategy = (setup.strategy_name or
+                                       getattr(self.strategy, "name", "unknown_strategy"))
+                decision["strategy_skip_reasons"] = json.dumps(
+                    {diagnostic_strategy: setup.diagnostic_reason}, sort_keys=True)
             elif getattr(type(self.strategy), "analyze_for_symbol", None) is not None:
                 reason = getattr(self.strategy, "last_reason", "")
                 if reason:

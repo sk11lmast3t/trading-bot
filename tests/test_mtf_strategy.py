@@ -185,7 +185,45 @@ def test_new_30m_15m_5m_rule_long_requires_all_three_stages(monkeypatch):
     assert setup.take_profit == 108
     assert setup.confidence == 0.70
     frame.loc[frame.index[-1], "close"] = 100.0
-    assert strategy.analyze(frame).signal == Signal.HOLD
+    rejected = strategy.analyze(frame)
+    assert rejected.signal == Signal.HOLD
+    assert rejected.diagnostic_reason == "no_5m_reclaim_trigger"
+
+
+def test_new_mtf_strategy_reports_which_higher_timeframe_gate_failed(monkeypatch):
+    cfg = BotConfig()
+    strategy = Mtf30m15m5mPaperStrategy(cfg)
+    idx = pd.date_range("2026-01-01", periods=800, freq="5min")
+    close = np.full(800, 100.0)
+    five = pd.DataFrame({
+        "open": close, "high": close + 1, "low": close - 1,
+        "close": close, "volume": 1.0, "ema_fast": close,
+    }, index=idx)
+    fifteen = pd.DataFrame({
+        "open": np.full(30, 201.0), "high": np.full(30, 203.0),
+        "low": np.full(30, 200.0), "close": np.full(30, 202.0),
+    }, index=pd.date_range("2026-01-01", periods=30, freq="15min"))
+    thirty = pd.DataFrame({
+        "open": np.linspace(100, 129, 30), "high": np.linspace(102, 131, 30),
+        "low": np.linspace(99, 128, 30), "close": np.linspace(101, 130, 30),
+    }, index=pd.date_range("2026-01-01", periods=30, freq="30min"))
+    monkeypatch.setattr("core.strategies.completed_bars",
+                        lambda data, rule, minutes: fifteen if minutes == 15 else thirty)
+    monkeypatch.setattr(Indicators, "ema", staticmethod(
+        lambda values, n: pd.Series(np.linspace(90, 110, len(values)), index=values.index)))
+    missing_setup = strategy.analyze(five)
+    assert missing_setup.signal == Signal.HOLD
+    assert missing_setup.diagnostic_reason == "no_direction_matched_15m_pullback_recovery"
+
+    flat = thirty.copy()
+    flat["close"] = 100.0
+    monkeypatch.setattr("core.strategies.completed_bars",
+                        lambda data, rule, minutes: fifteen if minutes == 15 else flat)
+    monkeypatch.setattr(Indicators, "ema", staticmethod(
+        lambda values, n: pd.Series(100.0, index=values.index)))
+    no_trend = strategy.analyze(five)
+    assert no_trend.signal == Signal.HOLD
+    assert no_trend.diagnostic_reason == "no_directional_30m_trend"
 
 def test_new_mtf_strategy_registry_and_paper_selection():
     cfg = BotConfig()

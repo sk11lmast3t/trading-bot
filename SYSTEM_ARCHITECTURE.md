@@ -66,6 +66,12 @@ Hermes is registered to this review folder as the â€œCrypto Bot Paper Researchâ€
 
 The current research probability artifact was trained for the old hourly decision setup. It is deliberately not attached to this new rule. Calibrated probability-dependent targets or leverage require independent chronological training/evaluation for this exact feature and entry definition. Evolve may evaluate candidate source in its documented research path; it does not automatically rewrite or deploy production strategy code. Hermes is a documentation/reasoning assistant only and must not receive exchange credentials or permission to run orders.
 
+## Separate liquidity research engines
+
+`core/liquidity_engines.py` adds two distinct registry entries, `liquidity_sweep_reversal` and `breakout_retest_continuation`. Both consume 5m OHLCV and build completed 15m, 1h, and 4h context. Confirmed 1h swing pivots are clustered into estimated support/resistance zones; a pivot is only used after its right-side confirmation bars are complete. The sweep engine requires a zone sweep/reclaim, a completed 15m structure shift, and a 5m reversal confirmation. The breakout engine requires a volume/body-qualified accepted 15m breakout, retest, and 5m continuation confirmation. Both use the opposing estimated zone as a structural target and reject setups below a 1.5 gross reward/risk ratio. Their 0.50 field is a fixed ranking score, not a probability. They are paper-only, do not set leverage, and are not connected to actual whale, trade-print, order-book, or on-chain observations. No independent performance validation has been run.
+
+The current implementation does not yet cover prior day/week levels, separate equal-high/low metadata, persisted zone lifecycle across restarts, calibration, or exchange-observed liquidity. These engines remain exploratory rules and do not replace the default strategy. HOLD reasons are propagated through the strategy engine and decision CSV for diagnosis without changing the entry criteria.
+
 ## 1. Scope, method, and trust boundaries
 
 - Source of truth for local code: this git worktree. Source of truth for

@@ -25,7 +25,8 @@ def test_registry_contains_all_registered_strategy_classes():
     assert set(STRATEGIES) == {
         "ema_rsi_atr", "momentum_scalper", "grid_scalper", "orderbook_imbalance",
         "kairi_disparity", "crypto_laggard", "combined", "mtf_trend_pullback",
-        "mtf_30m_trend_15m_setup_5m_entry",
+        "mtf_30m_trend_15m_setup_5m_entry", "liquidity_sweep_reversal",
+        "breakout_retest_continuation",
     }
 
 
@@ -45,6 +46,23 @@ def test_only_completed_candles_are_retained():
     frame = candles(3, "5min")
     result = completed_frame(frame, "5m", now=pd.Timestamp("2026-01-01 00:11"))
     assert list(result.index) == list(frame.index[:2])
+
+
+def test_dual_liquidity_engines_fetch_and_retain_their_required_history():
+    class Exchange:
+        def __init__(self):
+            self.limit = None
+
+        def fetch_ohlcv(self, symbol, timeframe, limit, since=None):
+            self.limit = limit
+            return candles()
+
+    engine = StrategyEngine(
+        ["liquidity_sweep_reversal", "breakout_retest_continuation"], ["5m"], BotConfig())
+    exchange = Exchange()
+    engine._fetch_raw(exchange, "BTC/USDT:USDT", "5m", None)
+    assert exchange.limit == 1442
+    assert engine._history_limit("5m") == 1442
 
 
 def test_strategy_failures_are_isolated_and_candle_fetch_is_cached(monkeypatch):
@@ -176,7 +194,7 @@ def test_multi_selection_preview_is_paper_only_and_reports_matrix():
         "--max-gross-exposure-pct", "1.5", "--max-open-positions", "1", "--show-config",
     ], environ={})
     summary = main.effective_config_summary(cfg)
-    assert len(summary["SELECTED STRATEGIES"]) == 9
+    assert len(summary["SELECTED STRATEGIES"]) == 11
     assert "5m" in summary["SELECTED TIMEFRAMES"]
     assert not summary["TIMEFRAME STRATEGY COMPATIBILITY"]["mtf_trend_pullback"]["1m"]["compatible"]
     assert summary["REAL ORDER EXECUTION"] == "DISABLED"
@@ -194,7 +212,7 @@ def test_multi_strategy_mode_is_rejected_for_live_execution():
 
 
 def test_full_strategy_timeframe_matrix_is_explicit_and_keeps_genuine_combinations():
-    assert len(STRATEGIES) == 9
+    assert len(STRATEGIES) == 11
     all_timeframes = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h",
                       "6h", "8h", "12h", "1d", "1w", "1M")
     assert len(all_timeframes) == 14

@@ -15,6 +15,9 @@ from core.strategies import (
     KairiDisparityStrategy, MomentumScalperStrategy, MtfTrendPullbackStrategy,
     OrderbookStrategy, Signal, TradeSetup, Mtf30m15m5mPaperStrategy,
 )
+from core.liquidity_engines import (
+    BreakoutRetestContinuationStrategy, LiquiditySweepReversalStrategy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,16 @@ STRATEGIES = {
         StrategyInfo("mtf_30m_trend_15m_setup_5m_entry", Mtf30m15m5mPaperStrategy,
                      ("ema_fast",), 720, "long/short",
                      context="completed 30m trend, 15m pullback setup and 5m reclaim trigger; fixed rule score, not calibrated probability",
+                     supported_timeframes=("5m",)),
+        StrategyInfo("liquidity_sweep_reversal", LiquiditySweepReversalStrategy,
+                     (), LiquiditySweepReversalStrategy.lookback_bars, "long/short",
+                     ("ohlcv",),
+                     context="4h regime, confirmed 1h zones, 15m sweep/reclaim and 5m reversal confirmation; research rule, not calibrated probability",
+                     supported_timeframes=("5m",)),
+        StrategyInfo("breakout_retest_continuation", BreakoutRetestContinuationStrategy,
+                     (), BreakoutRetestContinuationStrategy.lookback_bars, "long/short",
+                     ("ohlcv",),
+                     context="4h regime, confirmed 1h zones, accepted 15m breakout/retest and 5m continuation confirmation; research rule, not calibrated probability",
                      supported_timeframes=("5m",)),
     )
 }
@@ -304,7 +317,7 @@ class StrategyEngine:
                     continue
                 if cached:
                     raw = pd.concat([cached["frame"], raw]).loc[lambda x: ~x.index.duplicated(keep="last")]
-                    raw = raw.iloc[-max(800, 722 if timeframe == "5m" else 300):]
+                    raw = raw.iloc[-self._history_limit(timeframe):]
                 frame = completed_frame(raw, timeframe, now)
                 if frame is None:
                     self.last_support[key] = self._warn_data_problem(
@@ -380,7 +393,15 @@ class StrategyEngine:
                             continue
                         setup = strategy.analyze_with_orderbook(frame, book)
                     else:
-                        setup = strategy.analyze(frame)
+                        analyze_for_symbol = getattr(type(strategy), "analyze_for_symbol", None)
+                        setup = (strategy.analyze_for_symbol(frame, symbol)
+                                 if callable(analyze_for_symbol) else strategy.analyze(frame))
+                    if setup.signal == Signal.HOLD:
+                        reason = (getattr(setup, "diagnostic_reason", "") or
+                                  "strategy returned HOLD without a diagnostic")
+                        self.last_support[key] = reason
+                        self.last_skip_reasons[symbol][f"{name}@{timeframe}"] = reason
+                        continue
                     if setup.signal in (Signal.LONG, Signal.SHORT):
                         setup.strategy_name = f"{name}@{timeframe}"
                         costs = estimate_reward_cost(setup, self.config)
@@ -505,14 +526,22 @@ class StrategyEngine:
         return age <= maximum_age
 
     def _fetch_raw(self, exchange, symbol, timeframe, cached):
+        limit = self._history_limit(timeframe)
         if cached:
             since = int(pd.Timestamp(cached["frame"].index[-1]).timestamp() * 1000) + 1
             try:
                 return exchange.fetch_ohlcv(symbol, timeframe, 200, since=since)
             except TypeError:
                 # Compatibility with existing test doubles and older exchange wrappers.
-                return exchange.fetch_ohlcv(symbol, timeframe, 800)
-        return exchange.fetch_ohlcv(symbol, timeframe, 800)
+                return exchange.fetch_ohlcv(symbol, timeframe, limit)
+        return exchange.fetch_ohlcv(symbol, timeframe, limit)
+
+    def _history_limit(self, timeframe):
+        """Fetch and retain enough bars for every compatible selected strategy."""
+        required = max((STRATEGIES[name].min_bars for name in self.strategy_names
+                        if is_timeframe_compatible(name, timeframe)), default=300)
+        # KuCoin/CCXT OHLCV requests are capped at 1,500 candles by this adapter.
+        return min(1500, max(800, int(required) + 2))
 
     def _score(self, setup, entry_time):
         entry, stop, target = map(float, (setup.entry_price, setup.stop_loss, setup.take_profit))
