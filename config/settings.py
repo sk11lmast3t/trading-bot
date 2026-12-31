@@ -51,9 +51,6 @@ class ScalpingConfig:
 @dataclass
 class StrategyConfig:
     active_strategy: str = "ema_rsi_atr"     # combined, kairi_disparity, crypto_laggard, ema_rsi_atr, momentum_scalper, grid_scalper, orderbook_imbalance
-    coinlobster_enabled: bool = field(
-        default_factory=lambda: os.getenv("COINLOBSTER_ENABLED", "false").strip().lower()
-        in {"1", "true", "yes", "on"})
     
     # EMA / Momentum parameters
     ema_fast: int = 8
@@ -157,15 +154,16 @@ class AdaptiveLeverageConfig:
 class TrendSrSizingConfig:
     """Opt-in paper sizing for trend_sr_prob (--trend-sr-sizing). Off by default."""
     enabled: bool = False
-    p_min: float = 0.45
-    p_full: float = 0.75
-    base_risk: float = 0.0025
-    max_risk: float = 0.01
-    lev_min: float = 7.0
-    lev_max: float = 30.0
+    p_min: float = 0.65
+    p_full: float = 0.70
+    base_risk: float = 0.075
+    max_risk: float = 0.10
+    max_stop_risk_pct: float = 0.10
+    lev_min: float = 15.0
+    lev_max: float = 20.0
     liquidation_buffer: float = 0.003
-    max_margin_allocation_pct: float = 0.50
-    max_gross_exposure_pct: float = 1.0
+    max_margin_allocation_pct: float = 0.40
+    max_gross_exposure_pct: float = 8.0
     early_exit_r: float = 0.0   # 0 = off; >0 closes early once net PnL after costs >= this many R
     stagnation_hours: float = 0.0   # 0 = off; >0 closes a trade held this long that is still within +/- stagnation_band_r
     stagnation_band_r: float = 0.25

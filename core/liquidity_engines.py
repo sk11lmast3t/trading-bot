@@ -34,6 +34,24 @@ class LiquidityZone:
     invalidated: bool
     importance: float
     width_atr: float
+    kind: str = "confirmed_swing_cluster"
+
+
+@dataclass(frozen=True)
+class MarketStructure:
+    """Causal swing structure known at the close of the supplied frame."""
+    higher_highs: bool
+    higher_lows: bool
+    lower_highs: bool
+    lower_lows: bool
+    direction: int
+    latest_confirmed_high: float | None
+    latest_confirmed_low: float | None
+    bullish_break: bool
+    bearish_break: bool
+    range_high: float
+    range_low: float
+    range_atr: float | None
 
 
 @dataclass(frozen=True)
@@ -83,6 +101,111 @@ def confirmed_swings(frame: pd.DataFrame, *, left: int = 2, right: int = 2
         if lows[i] < np.min(lows[i - left:i]) and lows[i] <= np.min(lows[i + 1:i + right + 1]):
             swings.append((i, float(lows[i]), "support"))
     return tuple(swings)
+
+
+def market_structure(frame: pd.DataFrame, *, left: int = 2, right: int = 2,
+                     range_bars: int = 20) -> MarketStructure | None:
+    """Summarize confirmed swings and breaks using completed bars only.
+
+    A break is evaluated on the final completed candle against pivots confirmed
+    before that candle. The returned range is descriptive, not a trade signal.
+    """
+    clean = _validated_ohlcv(frame)
+    if clean is None or len(clean) < max(left + right + 3, range_bars):
+        return None
+    prior = clean.iloc[:-1]
+    pivots = confirmed_swings(prior, left=left, right=right)
+    highs = [value for _, value, side in pivots if side == "resistance"]
+    lows = [value for _, value, side in pivots if side == "support"]
+    hh = len(highs) >= 2 and highs[-1] > highs[-2]
+    lh = len(highs) >= 2 and highs[-1] < highs[-2]
+    hl = len(lows) >= 2 and lows[-1] > lows[-2]
+    ll = len(lows) >= 2 and lows[-1] < lows[-2]
+    direction = 1 if hh and hl else -1 if lh and ll else 0
+    last_close = float(clean["close"].iloc[-1])
+    latest_high = highs[-1] if highs else None
+    latest_low = lows[-1] if lows else None
+    atr = float(Indicators.atr(clean["high"], clean["low"], clean["close"], 14).iloc[-1])
+    recent = clean.iloc[-range_bars:]
+    range_high = float(recent["high"].max())
+    range_low = float(recent["low"].min())
+    range_atr = ((range_high - range_low) / atr
+                 if math.isfinite(atr) and atr > 0 else None)
+    return MarketStructure(
+        higher_highs=bool(hh), higher_lows=bool(hl), lower_highs=bool(lh),
+        lower_lows=bool(ll), direction=direction,
+        latest_confirmed_high=latest_high, latest_confirmed_low=latest_low,
+        bullish_break=latest_high is not None and last_close > latest_high,
+        bearish_break=latest_low is not None and last_close < latest_low,
+        range_high=range_high, range_low=range_low, range_atr=range_atr,
+    )
+
+
+def _reference_zone(*, symbol, timeframe, side, level, created_at, confirmed_at,
+                    kind, atr, price, clean):
+    half_width = max(0.10 * atr, price * 0.00025)
+    lower, upper = float(level) - half_width, float(level) + half_width
+    confirmed_at = pd.Timestamp(confirmed_at)
+    observed = clean.loc[clean.index > confirmed_at]
+    touches = sweeps = streak = 0
+    invalidated = False
+    for row in observed.itertuples():
+        touches += int(float(row.high) >= lower and float(row.low) <= upper)
+        if side == "support":
+            swept = float(row.low) < lower and float(row.close) > upper
+            broken = float(row.close) < lower
+        else:
+            swept = float(row.high) > upper and float(row.close) < lower
+            broken = float(row.close) > upper
+        sweeps += int(swept)
+        streak = streak + 1 if broken else 0
+        invalidated |= streak >= 2
+    return LiquidityZone(
+        zone_id=f"{symbol}:{timeframe}:{kind}:{side}:{pd.Timestamp(created_at).isoformat()}",
+        symbol=symbol, timeframe=timeframe, side=side, lower=lower, upper=upper,
+        created_at=pd.Timestamp(created_at), confirmed_at=confirmed_at,
+        touches=touches, zone_age_bars=len(observed), previous_sweep_count=sweeps,
+        invalidated=invalidated, importance=1.0 + min(touches, 8) * 0.10,
+        width_atr=(upper - lower) / atr, kind=kind,
+    )
+
+
+def _completed_reference_levels(clean, *, symbol, timeframe, atr, price):
+    """Return prior complete UTC day/week levels; incomplete source buckets fail closed."""
+    hourly = pd.Timedelta(hours=1)
+    index = clean.index
+    utc_index = index.tz_localize("UTC") if index.tz is None else index.tz_convert("UTC")
+    asof = utc_index[-1] + hourly
+    rows = clean.copy()
+    rows.index = utc_index
+    current_day = asof.normalize()
+    day_start = current_day - pd.Timedelta(days=1)
+    day_rows = rows.loc[(rows.index >= day_start) & (rows.index < current_day)]
+    current_week = current_day - pd.Timedelta(days=current_day.weekday())
+    week_start = current_week - pd.Timedelta(days=7)
+    week_rows = rows.loc[(rows.index >= week_start) & (rows.index < current_week)]
+    levels = []
+    expected_day = pd.date_range(day_start, current_day, freq="1h", inclusive="left")
+    if day_rows.index.equals(expected_day):
+        for column, side, kind in (("high", "resistance", "previous_day_high"),
+                                   ("low", "support", "previous_day_low")):
+            level = float(day_rows[column].max() if column == "high" else day_rows[column].min())
+            levels.append(_reference_zone(
+                symbol=symbol, timeframe=timeframe, side=side, level=level,
+                created_at=day_start, confirmed_at=current_day, kind=kind,
+                atr=atr, price=price, clean=rows,
+            ))
+    expected_week = pd.date_range(week_start, current_week, freq="1h", inclusive="left")
+    if week_rows.index.equals(expected_week):
+        for column, side, kind in (("high", "resistance", "previous_week_high"),
+                                   ("low", "support", "previous_week_low")):
+            level = float(week_rows[column].max() if column == "high" else week_rows[column].min())
+            levels.append(_reference_zone(
+                symbol=symbol, timeframe=timeframe, side=side, level=level,
+                created_at=week_start, confirmed_at=current_week, kind=kind,
+                atr=atr, price=price, clean=rows,
+            ))
+    return levels
 
 
 def detect_liquidity_zones(frame: pd.DataFrame, *, timeframe: str = "1h",
@@ -151,7 +274,12 @@ def detect_liquidity_zones(frame: pd.DataFrame, *, timeframe: str = "1h",
                 confirmed_at=confirmed_at, touches=touches, zone_age_bars=age,
                 previous_sweep_count=sweeps, invalidated=invalidated,
                 importance=importance, width_atr=width_atr,
+                kind=("equal_highs" if side == "resistance" else "equal_lows")
+                if len(cluster) > 1 else ("confirmed_swing_high" if side == "resistance"
+                                          else "confirmed_swing_low"),
             ))
+    zones.extend(_completed_reference_levels(clean, symbol=symbol, timeframe=timeframe,
+                                             atr=atr, price=price))
     zones.sort(key=lambda zone: (zone.invalidated, -zone.importance, zone.confirmed_at))
     return tuple(zones)
 
@@ -169,12 +297,6 @@ def _trend_direction(frame: pd.DataFrame) -> int:
     if close < current and current < prior:
         return -1
     return 0
-
-
-def _latest_confirmed_level(frame: pd.DataFrame, side: str) -> float | None:
-    pivots = [level for _, level, pivot_side in confirmed_swings(frame)
-              if pivot_side == side]
-    return pivots[-1] if pivots else None
 
 
 class _DualLiquidityStrategy(BaseStrategy):
@@ -237,7 +359,8 @@ class _DualLiquidityStrategy(BaseStrategy):
                 zone.confirmed_at <= decision_time]
 
     def _target_and_setup(self, context: MarketContext, *, side: int,
-                          entry: float, stop: float, reason_prefix: str = "") -> TradeSetup:
+                          entry: float, stop: float, setup_zone: LiquidityZone,
+                          reason_prefix: str = "") -> TradeSetup:
         opposing_side = "resistance" if side > 0 else "support"
         candidates = [zone for zone in self._fresh_zones(context, opposing_side)
                       if (zone.lower > entry if side > 0 else zone.upper < entry)]
@@ -254,7 +377,17 @@ class _DualLiquidityStrategy(BaseStrategy):
         if reward / risk < self.MIN_GROSS_RR:
             return self._hold(f"{reason_prefix}insufficient_structural_reward_risk")
         signal = Signal.LONG if side > 0 else Signal.SHORT
-        return TradeSetup(signal, entry, stop, target, 0.50, self.name)
+        return TradeSetup(
+            signal, entry, stop, target, 0.50, self.name,
+            metadata={"engine": self.name, "symbol": context.symbol,
+                      "direction": "LONG" if side > 0 else "SHORT",
+                      "setup_zone_id": setup_zone.zone_id,
+                      "setup_zone_kind": setup_zone.kind,
+                      "target_zone_id": target_zone.zone_id,
+                      "target_zone_kind": target_zone.kind,
+                      "trend_4h": context.trend,
+                      "gross_reward_risk": reward / risk},
+        )
 
 
 class LiquiditySweepReversalStrategy(_DualLiquidityStrategy):
@@ -295,11 +428,11 @@ class LiquiditySweepReversalStrategy(_DualLiquidityStrategy):
             return self._hold("no_15m_sweep_and_reclaim")
         if not self.MIN_SWEEP_DEPTH_ATR <= depth / atr15 <= self.MAX_SWEEP_DEPTH_ATR:
             return self._hold("15m_sweep_depth_outside_atr_band")
-        structure_side = "resistance" if side > 0 else "support"
-        structure_level = _latest_confirmed_level(fifteen.iloc[:-1], structure_side)
-        if structure_level is None:
+        structure = market_structure(fifteen)
+        if structure is None:
             return self._hold("no_confirmed_15m_structure_level")
-        if (side > 0 and close <= structure_level) or (side < 0 and close >= structure_level):
+        structure_break = structure.bullish_break if side > 0 else structure.bearish_break
+        if not structure_break:
             return self._hold("no_15m_market_structure_shift")
         if len(five) < 2:
             return self._hold("insufficient_5m_entry_bars")
@@ -317,6 +450,7 @@ class LiquiditySweepReversalStrategy(_DualLiquidityStrategy):
         if not self.MIN_STOP_ATR <= stop_distance_atr <= self.MAX_STOP_ATR:
             return self._hold("sweep_stop_distance_outside_atr_band")
         return self._target_and_setup(context, side=side, entry=entry, stop=stop,
+                                      setup_zone=zone,
                                       reason_prefix="sweep_")
 
 
@@ -409,4 +543,5 @@ class BreakoutRetestContinuationStrategy(_DualLiquidityStrategy):
         if not self.MIN_STOP_ATR <= stop_distance_atr <= self.MAX_STOP_ATR:
             return self._hold("retest_stop_distance_outside_atr_band")
         return self._target_and_setup(context, side=side, entry=entry, stop=stop,
+                                      setup_zone=zone,
                                       reason_prefix="breakout_")

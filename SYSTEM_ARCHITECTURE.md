@@ -14,19 +14,10 @@ the current-status list here. This list describes the current working changes.
 - Paper execution checks an order-book reference against the planned stop
   and target before sizing. A quote does not guarantee a fill or depth for
   the full order.
-- The market-flow interface accepts timestamped observations of executed trades,
-  depth, open interest, funding and transfers. Only aligned executions and depth
-  produce an inferred direction. No exchange or chain feed is connected by
-  default. Optional paper confirmation is independent of the model's neutral
-  flow feature.
-- `core/coinlobster_provider.py` is an optional read-only provider for radar
-  analytics. It is disabled by default and is wired only into the opt-in,
-  paper-only `trend_sr_prob` strategy. It preserves provider analytics as a
-  distinct category, applies freshness/coverage checks, caches the global radar
-  response, and reserves documented request credits in a local ledger. It does
-  not expose trade-level history to replay. The public keyless schema was
-  observed, while authenticated Free-key access and response schema remain
-  unverified; D05 is partial.
+- Whale tracking, wallet hunting, radar adapters, and market-flow providers
+  have been removed. No strategy or replay command accepts external whale data.
+  Historical report files and the saved probability-model schema are preserved;
+  the old model's final feature slot is now hard-coded to zero for compatibility.
 - Models require fitted, finite coefficients and compatible feature metadata.
   Target-first probability and conditional non-target return are used for EV.
   Calibration and profitability still require fresh out-of-sample evidence.
@@ -62,15 +53,21 @@ untouched); configured remote `origin/main` reported `7fcac494d4776116a93b91a7d8
 
 mtf_30m_trend_15m_setup_5m_entry is a separately selectable paper rule. The engine downloads and closes 5-minute candles; the strategy builds only fully completed 15-minute and 30-minute bars. It requires a 30-minute EMA(20) trend and slope, a direction-matched 15-minute EMA(20) pullback/recovery in the recent four completed bars, and a 5-minute close crossing back through the fast EMA. Stop distance is 1.5 x 15-minute ATR(14); target distance is 2R. The score of 0.70 is a fixed ranking value, not an estimated win probability. Existing cost and portfolio risk checks remain downstream. The older mtf_trend_pullback and trend_sr_prob strategies remain available and unchanged.
 
-Hermes is registered to this review folder as the “Crypto Bot Paper Research” project. Its default local Qwen 2B model is also wired as an optional Evolve proposal model through Ollama's native loopback API. This is explicit invocation only: the model can propose one research candidate, while Evolve's source restrictions, worker evaluation and validation gates remain in force. It does not watch trades, retrain on paper outcomes, or rewrite the strategy automatically. The local endpoint configuration is ignored, mode 0600, and has no exchange credentials; evolve/.llm_env.example contains only non-secret local settings.
+This repository does not contain or verify a Hermes runtime, Hermes MCP server, or Hermes attachment to an external review folder. External VPS components were reported by the user but were not inspected from this workspace. Evolve has an optional local Ollama proposal path that is invoked explicitly and remains separate from trading execution; no external Hermes wiring is established here.
 
-The current research probability artifact was trained for the old hourly decision setup. It is deliberately not attached to this new rule. Calibrated probability-dependent targets or leverage require independent chronological training/evaluation for this exact feature and entry definition. Evolve may evaluate candidate source in its documented research path; it does not automatically rewrite or deploy production strategy code. Hermes is a documentation/reasoning assistant only and must not receive exchange credentials or permission to run orders.
+The current research probability artifact was trained for the old hourly decision setup. It is deliberately not attached to this new rule. Calibrated probability-dependent targets or leverage require independent chronological training/evaluation for this exact feature and entry definition. Evolve may evaluate candidate source in its documented research path; it does not automatically rewrite or deploy production strategy code. Any externally operated Hermes assistant is outside this repository's verified boundary and must not receive exchange credentials or permission to run orders.
 
 ## Separate liquidity research engines
 
-`core/liquidity_engines.py` adds two distinct registry entries, `liquidity_sweep_reversal` and `breakout_retest_continuation`. Both consume 5m OHLCV and build completed 15m, 1h, and 4h context. Confirmed 1h swing pivots are clustered into estimated support/resistance zones; a pivot is only used after its right-side confirmation bars are complete. The sweep engine requires a zone sweep/reclaim, a completed 15m structure shift, and a 5m reversal confirmation. The breakout engine requires a volume/body-qualified accepted 15m breakout, retest, and 5m continuation confirmation. Both use the opposing estimated zone as a structural target and reject setups below a 1.5 gross reward/risk ratio. Their 0.50 field is a fixed ranking score, not a probability. They are paper-only, do not set leverage, and are not connected to actual whale, trade-print, order-book, or on-chain observations. No independent performance validation has been run.
+`core/liquidity_engines.py` adds two distinct registry entries, `liquidity_sweep_reversal` and `breakout_retest_continuation`. Both consume 5m OHLCV and build completed 15m, 1h, and 4h context. Confirmed 1h swing pivots are clustered into estimated support/resistance zones; equal-high/low clusters are labeled separately. Prior UTC day/week highs and lows are added only from complete contiguous hourly buckets. A pivot is only used after its right-side confirmation bars are complete. A market-structure summary exposes HH/HL/LH/LL, confirmed swing levels, completed-close breaks, and a descriptive consolidation range. The sweep engine requires a zone sweep/reclaim, a completed 15m structure shift, and a 5m reversal confirmation. The breakout engine requires a volume/body-qualified accepted 15m breakout, retest, and 5m continuation confirmation. Both use the opposing estimated zone as a structural target and reject setups below a 1.5 gross reward/risk ratio. Their 0.50 field is a fixed ranking score, not a probability. They are paper-only, do not set leverage, and use OHLCV-derived information only. No independent performance validation has been run.
 
-The current implementation does not yet cover prior day/week levels, separate equal-high/low metadata, persisted zone lifecycle across restarts, calibration, or exchange-observed liquidity. These engines remain exploratory rules and do not replace the default strategy. HOLD reasons are propagated through the strategy engine and decision CSV for diagnosis without changing the entry criteria.
+The current implementation does not yet persist zone lifecycle across restarts or use exchange-observed liquidity. Offline calibration code exists, but no engine-specific training samples have been qualified. These engines remain exploratory rules and do not replace the default strategy. HOLD reasons are propagated through the strategy engine and decision CSV for diagnosis without changing the entry criteria. The engines are registered for the paper strategy path and reject live-mode configuration; no validated futures execution equivalence is claimed.
+
+`core/dual_probability.py` adds an offline target-first probability research API. It fits one L2 logistic model and Platt calibrator per engine and direction, requires features timestamped no later than entry and labels after entry, purges overlapping outcomes across chronological SEARCH subwindows, and reports a frozen validation partition separately. The API refuses HOLDOUT rows and LLM hypothesis records. It does not supply runtime setup confidence, size, or leverage. No historical engine-specific dataset has been qualified, so no probability calibration or performance result is claimed.
+
+## Post-trade review boundary
+
+On paper trade close, `main.py` records the trade outcome and its immutable review snapshot through `core/state.py` in one SQLite transaction. Stable `trade_id` values prevent duplicate trade/snapshot/job rows. Snapshot rows have database triggers that reject updates and deletes, and a checksum is verified on read. The separate `core.trade_review_worker` claims durable jobs with a bounded attempt count and lease, sends only an allowlisted snapshot to a local loopback Ollama endpoint, validates a narrow JSON response, and stores an idempotent report. It does not receive exchange API headers or expose order tools. A crashed/expired job can be reclaimed; a final ambiguous failure stays visible as `analysis_unknown`. This gives a recoverable local review record, not exactly one model invocation. `scripts/trade_review_report.py` provides read-only daily/weekly UTC summaries of saved jobs, outcomes, and repeated model wording; it does not infer causes, establish profitability, or call a model. No Hermes MCP server or memory aggregation is wired.
 
 ## 1. Scope, method, and trust boundaries
 
@@ -95,14 +92,14 @@ The current implementation does not yet cover prior day/week levels, separate eq
 | Entry points | `main.py`, `run_backtest.py`, `app_dashboard.py` | Paper/live bot CLI, fixed backtest script, Streamlit dashboard |
 | Config | `config/settings.py`, `config/measured_costs.json` | Dataclass defaults (paper mode), observed cost assumptions |
 | Core runtime | `core/exchange.py`, `risk_manager.py`, `fills.py`, `state.py`, `indicators.py`, `strategies.py`, `strategy_engine.py`, `backtester.py`, `candle_cache.py`, `walk_forward.py`, `adaptive_leverage.py` | Exchange simulation/connector, risk, fills, SQLite/state persistence, indicators, strategies and deterministic multi-strategy/timeframe arbitration, backtesting, leverage planning |
-| Trend/S-R research | `core/trend_sr_prob.py`, `trend_sr_live.py`, `trend_sr_sizing.py`, `trend_sr_early_exit.py`, `trend_sr_whale_proxy.py` | Isolated probability-model research, paper wrapper, opt-in sizing/early exit, upstream whale proxy with shared offline provider implementation |
+| Trend/S-R research | `core/trend_sr_prob.py`, `trend_sr_live.py`, `trend_sr_sizing.py`, `trend_sr_early_exit.py` | Isolated probability-model research, paper wrapper, and opt-in sizing/early exit; legacy model dimension remains neutral |
 | ML | `core/gru_predictor.py`, `core/ml_optimizer.py`, `models/` | Optional TensorFlow GRU filter (default off) and ML utilities; GRU assets present |
 | Evolution | `evolve/__main__.py`, `propose.py`, `evaluate.py`, `gates.py`, `splits.py`, `costs.py`, `report.py`, `ledger.py`, `ledger.jsonl` (append-only) | Candidate proposal, network-disabled subprocess evaluation with source restrictions and identity checks, validation gates, calendar splits, reports; no OS sandbox |
 | Candidates | `strategies/candidates/gen_*.py`, `evolve_*.py` | Experimental strategy products; none promoted |
 | Scripts | `scripts/*.py` | Data download, baseline/paper/journal/parity reporting, trend-S-R research/training/replay, new coverage/hold-funnel diagnostics |
 | Other packages | `degen/` (observation collector/store/report), `scratchpad/`, tests in `tests/` | Independent observation-only tooling and tests |
 | Data | `data_kucoin/` (9 symbols), `data_smoke/` (2 symbols), `reports/`, `reports_smoke/` | Tracked sample CSVs and historical report snapshots |
-| New audit modules | `core/htf_context.py`, `whale_flow.py`, `data_coverage.py`, `replay_accounting.py`, `hold_diagnostics.py`, `feedback_outbox.py`; `scripts/coverage_report.py`, `hold_funnel_report.py`, `replay_paper_exits.py` | Offline diagnostics/enhancements (not wired into live loop) |
+| New audit modules | `core/htf_context.py`, `data_coverage.py`, `replay_accounting.py`, `hold_diagnostics.py`, `feedback_outbox.py`; `scripts/coverage_report.py`, `hold_funnel_report.py`, `replay_paper_exits.py` | Offline diagnostics/enhancements (not wired into live loop) |
 
 Note: `catalogs/`, `runs/`, `shelves/`, and `archive/` described in some
 workspace notes are not tracked at this HEAD; local `logs/` and
@@ -153,9 +150,13 @@ fields, and `strategy_skip_reasons` (JSON dict of `strategy@timeframe -> reason`
   exercised).
 - GRU filter disabled (`use_gru_filter=False`); assets under `models/`.
 - `adaptive_leverage.enabled=False` (paper-only opt-in, min 1×–max 3×).
-- `trend_sr_sizing.enabled=False`; its opt-in range includes `lev_min=7.0`,
-  `lev_max=30.0`. **No production config was changed; 7×–30× leverage was not
-  enabled or tested.**
+- `trend_sr_sizing.enabled=False`; the current local opt-in profile requests
+  probability-scaled 15×–20× leverage, 7.5%–10% stop-risk budget, and a 40%
+  portfolio margin ceiling. Stop-risk and the estimated isolated liquidation
+  boundary can reduce size or reject a setup. The score from the separate
+  30m/15m/5m rule is not a probability and cannot activate this sizing path.
+  The margin cap scales with current equity ($40 on $100, $400 on $1,000).
+  No production config was changed and no exchange-equivalence claim is made.
 - `backtest.funding_rate=0.0`; default maker/taker/slippage 0.0004/0.0006/0.0005
   in `BacktestConfig`, while `config/measured_costs.json` records
   0.0002/0.0005/0.0003.
@@ -279,7 +280,6 @@ or automatic deployment/model replacement was attempted.
 | `run_backtest.py`, `app_dashboard.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Standalone script/dashboard; not part of trading loop |
 | `degen/` | **EXPERIMENTAL** (observation-only) | No network source, no order/wallet code |
 | `core/htf_context.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Strict completed 1H/4H/1D bridge from 5m bars; offline tests pass; not called by live loop |
-| `core/whale_flow.py`, `core/trend_sr_whale_proxy.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Provider interface + neutral/static/legacy/volume-shock offline providers; no real whale data provider wired |
 | `core/data_coverage.py`, `scripts/coverage_report.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Offline coverage/thin-symbol report; generated `reports/coverage_2026-12-25.*` |
 | `core/replay_accounting.py`, realistic flags in `scripts/replay_paper_exits.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Opt-in liquidation/funding/MTM equity/margin; legacy options remain opt-in; reference-price stop accounting corrected |
 | `core/hold_diagnostics.py`, `scripts/hold_funnel_report.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Offline read-only HOLD/skip funnel diagnostics from decision CSV; tests use fixtures (no production log locally) |
@@ -303,10 +303,7 @@ or automatic deployment/model replacement was attempted.
   resamples completed 5m bars into completed 1H/4H/1D candles with strict UTC
   alignment and rejects stale/incomplete context (`HTFContextError`). Offline
   only, not wired into decisions.
-- **Whale flow:** providers return explicit statuses
-  (`available`/`unavailable`/`stale`/`invalid`/`error`); `NeutralWhaleProvider`
-  is default; `VolumeShockWhaleProvider` uses causal volume shock with no
-  external wallet data. `provider_coverage` reports per-symbol availability.
+- **Whale tracking:** removed from code, configuration, strategy selection, and replay.
 - **Replay accounting:** closed-bar engine plus optional mark-to-market equity,
   isolated-margin liquidation (gap-through fills at bar open; liquidation level
   within bar), signed/conservative funding, and fee/slippage costs; legacy

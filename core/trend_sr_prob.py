@@ -7,7 +7,6 @@ to the network or an exchange.
 Pieces
   * trend_memory      per-symbol regime (UP / DOWN / RANGE) with persistence
   * sr zones          swing-pivot clusters plus prior-day high/low, causal
-  * WhaleFlow         optional provider interface; the default is a neutral stub
   * LogisticModel     numpy logistic regression -> win probability p
   * size_position     probability-scaled risk with hard caps
   * generate_samples  setups for one symbol with simulated outcomes
@@ -32,7 +31,7 @@ UP, DOWN, RANGE = 1, -1, 0
 FEATURES = (
     "log_touches", "recency", "width_atr", "wick", "body", "log_vol",
     "align_1h", "align_4h", "strength_align", "log_persist", "dist_atr",
-    "stop_atr", "target_r", "cost_over_r", "broken", "whale",
+    "stop_atr", "target_r", "cost_over_r", "broken", "reserved_neutral",
 )
 STRATEGY_FEATURE_VERSION = "completed-context-entry-v2"
 
@@ -207,25 +206,6 @@ def _daily_levels(df5: pd.DataFrame):
 
 
 # --------------------------------------------------------------------------
-# Whale / wallet-flow interface (stub)
-# --------------------------------------------------------------------------
-class WhaleFlow:
-    """Provider interface. signal() returns a score in [-1, 1] (positive =
-    whale flow supports longs) or None when unavailable or rate-limited."""
-
-    def signal(self, symbol: str, ts: pd.Timestamp):
-        raise NotImplementedError
-
-
-class NeutralWhaleFlow(WhaleFlow):
-    """Default. No network, no data: always 'unavailable', which the model
-    treats as neutral (feature 0). Nothing about whale flow is tested here."""
-
-    def signal(self, symbol, ts):
-        return None
-
-
-# --------------------------------------------------------------------------
 # Probability model
 # --------------------------------------------------------------------------
 def _sigmoid(z):
@@ -383,7 +363,7 @@ def sim_runner(side, o, h, l, c, i0, stop, entry_ref, risk, atr, params, costs):
 # Setup generation for one symbol
 # --------------------------------------------------------------------------
 def _features(side, z: Zone, i, o_i, h_i, l_i, c_i, vol_ratio, atr, regime1, regime4,
-              strength, persist, stop_frac, risk, target_r, cost_rt, broken, whale):
+              strength, persist, stop_frac, risk, target_r, cost_rt, broken):
     rng = max(h_i - l_i, 1e-12)
     wick = ((min(o_i, c_i) - l_i) if side == 1 else (h_i - max(o_i, c_i))) / rng
     dist = ((c_i - z.hi) if side == 1 else (z.lo - c_i)) / atr
@@ -394,13 +374,12 @@ def _features(side, z: Zone, i, o_i, h_i, l_i, c_i, vol_ratio, atr, regime1, reg
         math.log(min(max(vol_ratio, 0.05), 20.0)),
         align1, regime4 * side, strength * align1,
         math.log1p(min(persist, 300)), dist, risk / atr, target_r,
-        cost_rt / stop_frac, float(broken), 0.0 if whale is None else float(whale) * side,
+        cost_rt / stop_frac, float(broken), 0.0,
     ]
 
 
 def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
-                     costs: Costs = Costs(), whale: WhaleFlow | None = None,
-                     start=None, end=None, warmup_bars: int = 400,
+                     costs: Costs = Costs(), start=None, end=None, warmup_bars: int = 400,
                      htf_context=None, live_decision: bool = False):
     """Setups with simulated outcomes. Only 1h bars whose decision time lies in
     [start, end) are returned (earlier bars warm the indicators up).
@@ -415,7 +394,6 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
     if df5.index.tz is not None:
         df5.index = df5.index.tz_convert("UTC").tz_localize(None)
     df5.index = df5.index.as_unit("ns")
-    whale = whale or NeutralWhaleFlow()
     if htf_context is not None:
         if not getattr(htf_context, "valid", False):
             raise ValueError("validated HTF context is required")
@@ -567,10 +545,9 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
             persist = int(tm["persist"].iloc[i])
             back = slice(max(0, i - 24), i)
             broken = bool((c[back] < z.lo).any()) if side == 1 else bool((c[back] > z.hi).any())
-            ws = whale.signal(symbol, pd.Timestamp(ends[i]))
             feats = _features(side, z, i, o[i], h[i], l[i], c[i], v[i] / vol_mean[i], a,
                               regime1, regime4, strength, persist, stop_frac, risk,
-                              target_r, costs.round_trip, broken, ws)
+                              target_r, costs.round_trip, broken)
 
             if live_decision:
                 samples.append({

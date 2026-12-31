@@ -138,7 +138,6 @@ def main(argv=None):
     w(f"Search months: {months[0][0]:%Y-%m} .. {months[-1][0]:%Y-%m}; test months start at index {args.first_test_month}")
     w(f"Costs: fee {costs.fee} per side, slippage {costs.slippage} (round trip {costs.round_trip * 100:.2f}%), spot-style, 1x")
     w("Parameters were fixed in advance and NOT tuned on these results.")
-    w("Whale/wallet flow: NOT tested (neutral stub, no historical data).")
     w("")
     w("SIGNAL FUNNEL (all search months, before the model)")
     for k, v in counts_total.items():

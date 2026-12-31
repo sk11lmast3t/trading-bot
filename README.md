@@ -13,9 +13,9 @@ Research histories and risk assumptions include KuCoin Futures data, but the run
 | Status | Capabilities |
 |---|---|
 | Implemented | Existing EMA/RSI/ATR and other registered strategies; paper exchange; order and position management; stops, targets, trailing and breakeven logic; cost-aware backtester; coverage and HOLD diagnostics; local SQLite state; side-aware linear PnL and paper liquidation estimates. |
-| Partially implemented | `trend_sr_prob` completed-bar multi-timeframe context, support/resistance and 5m event/volume gates; disabled-by-default CoinLobster radar analytics; research splits and snapshot validation; Evolve candidate evaluation and promotion checks; local feedback outbox. Authenticated CoinLobster Free access and its response schema remain unverified. |
+| Partially implemented | `trend_sr_prob` completed-bar multi-timeframe context, support/resistance and 5m event/volume gates; research splits and snapshot validation; Evolve candidate evaluation and promotion checks; local feedback outbox. Whale tracking has been removed from strategy runtime. |
 | Experimental / research only | Probability-based strategy and sizing, candidate generation/evaluation, flow scoring from supplied observations, replay liquidation and portfolio accounting, adaptive leverage research. Experimental paths are not evidence of profitability. |
-| Not implemented as an operational integration | A configured KuCoin whale feed, blockchain wallet tracking, receiver-side feedback deduplication, exchange-exact liquidation, sealed holdout access, and an independently validated live strategy. |
+| Not implemented / not part of the bot | Whale feeds and wallet tracking were removed; receiver-side feedback deduplication, exchange-exact liquidation, sealed holdout access, and an independently validated live strategy remain unavailable. |
 | Requires external provider or credentials | Private live orders require exchange credentials and explicit live confirmation. Optional LLM candidate generation requires an OpenAI-compatible endpoint and credentials. Public exchange data needs network access but not private credentials. |
 
 ## Strategy decision path
@@ -29,54 +29,7 @@ The paper-only `trend_sr_prob` decision path is:
 5. For a candidate order, `main.py` checks a recent top-of-book price and stop/target geometry. A quoted price is a reference check, not a guaranteed fill; displayed size, queue position, latency, impact, and partial execution can differ.
 6. The standard paper execution and risk paths handle sizing, order simulation, stops, targets, accounting, and portfolio checks. `trend_sr_sizing` is separately opt-in.
 
-The default model feature for flow remains neutral unless a compatible model is explicitly trained. The optional runtime flow gate is not a default feed and does not make a volume proxy equivalent to observed whale trades.
-
-## Whale and market-flow information
-
-The code separates these kinds of information:
-
-- **Large executed trades:** trade records with exchange-reported side and size. A trade is an execution; it does not identify the trader or wallet behind it.
-- **Aggressor-side flow:** buy- versus sell-initiated executed notional over a defined time window. The provider must define how the exchange's trade-side field is interpreted.
-- **Order-book depth:** bid and ask quantity at a stated depth and timestamp. It is a changing snapshot, not a fill guarantee or a measure of executed demand.
-- **Open interest:** aggregate outstanding contract exposure. A change does not identify whether new positions are LONG or SHORT.
-- **Funding:** a periodic payment rate and timing. Funding can be contextual information; its sign alone is not a directional position signal.
-- **Blockchain transfers:** asset movement between addresses. A transfer does not prove an exchange deposit, a trade, or a LONG/SHORT position.
-
-`core.market_flow.MarketFlowProvider` scores supplied fresh execution and depth observations only when they meet its validation rules and agree directionally. `core.whale_flow.VolumeShockWhaleProvider` and `core.trend_sr_whale_proxy.VolumeShockWhaleFlow` are explicitly offline volume-shock proxies; they are not wallet tracking or verified whale trades. A volume spike alone is not a whale observation.
-
-KuCoin documents public Futures recent trade history (up to 100 records), public part order books (20 or 100 levels), funding-rate endpoints, and open-interest endpoints. The repository has no configured adapter that converts these endpoints into validated time-window flow observations, and it does not fetch blockchain transfers. Historical coverage and retention differ by endpoint; current public observations cannot reconstruct a long historical flow series. No universal large-trade dollar threshold is used: research thresholds are configurable and must be selected per contract, unit, period, and market. See the [KuCoin Futures trade history](https://www.kucoin.com/docs-new/rest/futures-trading/market-data/get-trade-history), [part order book](https://www.kucoin.com/docs-new/rest/futures-trading/market-data/get-part-orderbook), [current funding](https://www.kucoin.com/docs-new/v2/rest/ua/get-current-funding), and [open interest](https://www.kucoin.com/docs-new/v2/rest/ua/get-futures-open-interest) documentation.
-
-### Optional CoinLobster radar provider
-
-`core/coinlobster_provider.py` implements the read-only CoinLobster whale-radar endpoint through the existing `WhaleFlowProvider` interface. It is disabled by default and is only constructed for the paper-only `trend_sr_prob` strategy when `COINLOBSTER_ENABLED=true`. The provider reads radar analytics; it does not treat rows as individual trades, does not infer wallet identity, and does not turn transfers, funding, open interest, or order-book data into executed buy/sell flow.
-
-The only supported endpoint is `GET /whales/radar?window=4h` with Bearer authentication, or the separate keyless `GET /api/public/whale-radar?window=4h` when `COINLOBSTER_SOURCE=public` is explicitly selected. Authenticated radar is documented at 30 credits per request. The Free plan advertises 250 credits per month, refilled on the account billing date, with the whale feed one hour late and 12 hours of history. The keyless public endpoint is rate-limited by IP and hides some dollar amounts. It is not a substitute for historical event data. The initial `generatedAt` response was an integer with millisecond-sized epoch magnitude; the public docs do not specify its timestamp unit, so the parser accepts only that observed shape and rejects other timestamp forms. The authenticated Free-key response has not been observed in this workspace; an unexpected schema returns `malformed_response` and supplies no signal. No actual API key was available or requested. Consult the official [API reference](https://coinlobster.com/developers), [Free/Pro FAQ](https://coinlobster.com/faq), and [pricing](https://coinlobster.com/pricing) before changing endpoint, budget, or latency assumptions.
-
-Configure these values in `.env` or the process environment:
-
-```dotenv
-COINLOBSTER_ENABLED=false
-COINLOBSTER_SOURCE=api
-COINLOBSTER_API_KEY=
-COINLOBSTER_WINDOW=4h
-COINLOBSTER_CREDIT_CEILING=250
-COINLOBSTER_POLL_INTERVAL_SECONDS=3600
-COINLOBSTER_MAX_AGE_SECONDS=7200
-COINLOBSTER_BILLING_CYCLE_ID=
-COINLOBSTER_BUDGET_PATH=
-```
-
-Set `COINLOBSTER_API_KEY` only in a local secret store or ignored `.env`; never put it in source, reports, command output, or test fixtures. If a key is exposed, revoke it in the CoinLobster account and create a replacement. `COINLOBSTER_SOURCE=public` sends no key and reserves zero credits. The authenticated radar path sends the key only as an HTTPS Bearer header and reserves the documented 30-credit request cost before sending. The local reservation ledger defaults under `%LOCALAPPDATA%\rea-coinlobster\credit-ledger.json` on Windows. It records endpoint, request time, status, and reserved credits without storing headers or response bodies. Timeouts and unknown outcomes remain reserved conservatively. `HTTP 402` permanently blocks that configured billing-cycle ID. The cycle ID is not auto-reset; update it manually only after confirming the account billing-date refill. The local ceiling can be lowered but cannot be raised above 250.
-
-Requests use separate connect/read timeouts, at most two attempts for transient network, `429`, or `5xx` results, bounded exponential backoff, a 256 KiB body limit, JSON content-type/schema checks, and no redirects. `401`, `403`, and `402` are never retried. Identical global radar requests share a thread-safe in-memory cache using the configured polling interval. If the feature is enabled but credentials/data/coverage are missing or stale, the existing strategy flow gate returns HOLD. The provider does not write historical snapshots; replay cannot consume current responses as past data and rejects a snapshot generated after its decision time. The keyless response schema was observed once, but Free-key access, authenticated response shape, actual credit use, coverage, and latency have not been verified here. This integration does not establish a trading edge.
-
-Run provider tests offline with:
-
-```powershell
-python -B -m pytest -q tests/test_coinlobster_provider.py
-```
-
-The tests use mocked HTTP responses. They make no CoinLobster calls and need no API key. To verify configuration without enabling trading, inspect the provider object under a test or use the test suite; no real API key or paid request is needed.
+Whale tracking and market-flow gating are not part of the trading runtime. The configured strategies use their own OHLCV-based rules and existing risk limits; they do not fetch CoinLobster, trades, wallet transfers, or whale observations.
 
 ## Risk and accounting
 
@@ -90,7 +43,9 @@ The tests use mocked HTTP responses. They make no CoinLobster calls and need no 
 
 ## Hermes and local Evolve model
 
-Hermes is attached to the paper-research review folder and uses a small local Qwen model through Ollama. Evolve can explicitly call that same model using its Ollama-native loopback adapter; no hosted API key is needed. Configuration is in the ignored, mode-600 evolve/.llm_env file. evolve/.llm_env.example has the non-secret example. This does not start Evolve automatically, connect it to trade execution, or allow it to edit the running strategy. Generated candidates still require the existing evaluation and validation gates. A proposal model is not a probability calibration model.
+The repository does not contain or verify a Hermes runtime, Hermes MCP server, or Hermes attachment to an external folder. Those external VPS components were reported by the user but were not inspected from this workspace. Evolve has an optional local Ollama proposal adapter in its existing research workflow; it requires explicit invocation and is separate from trading execution. A proposal model is not a probability calibration model.
+
+Paper trade closes create a content-hashed immutable SQLite snapshot and one idempotent local review job in the same database transaction. The optional Qwen worker reads a narrow snapshot whitelist, connects only to loopback Ollama, and has no exchange/order tools. Configure `PAPER_REVIEW_MODEL` and optionally `PAPER_REVIEW_BASE_URL`; run one queued review with `python -B -m core.trade_review_worker --once`, or run the separate worker with `python -B -m core.trade_review_worker`. Failed/ambiguous jobs remain visible in SQLite; delivery is not claimed exactly once at the model-call level. Read-only daily and weekly summaries are available with `python -B scripts/trade_review_report.py --period daily` and `python -B scripts/trade_review_report.py --period weekly`; `--database PATH` selects a specific SQLite file and `--json` emits machine-readable output. These summaries count saved reports and repeated wording as hypotheses; they do not establish causes or profitability and do not call a model. The worker and reports are not started by the trading process, and Hermes/MCP integration is not implemented by them.
 
 ## Multi-timeframe paper strategy
 
@@ -98,7 +53,11 @@ The optional mtf_30m_trend_15m_setup_5m_entry strategy evaluates the completed 3
 
 The returned 0.70 value is a fixed rule-ranking score, not a calibrated 70% win probability. It does not increase leverage. Existing portfolio, stop-risk, margin and exposure caps continue to govern the paper order. This strategy has regression tests for the three-stage gate and completed higher-timeframe aggregation, but it has not been trained or evaluated as a probability model and has no claim of profitability. Small Solana-token discovery remains a separate integration and is not supplied by this strategy.
 
-Two additional **research-only, paper-only** rules are available through the multi-strategy registry: `liquidity_sweep_reversal` and `breakout_retest_continuation`. They derive estimated 1h support/resistance zones from confirmed OHLCV swing clusters, use completed 4h regime and 15m setup context, and require a 5m entry confirmation. The sweep rule looks for a failed move through a zone; the breakout rule looks for an accepted breakout and retest. These are deterministic rules, not whale observations or calibrated probabilities. Their fixed 0.50 values are ranking scores. They do not configure leverage, and they have not been evaluated on independent historical partitions. They do not implement prior day/week levels, on-chain flows, exchange trade prints, or actual resting stop data. The engines reject live-mode configuration.
+`--trend-sr-sizing` is a separate opt-in for `trend_sr_prob`, whose setup confidence comes from its compatible model. It rejects model probabilities below 65%, maps 15x at 65% to 20x at 70%, and scales its stop-risk budget from 7.5% to 10% across that band. Its total portfolio margin cap is 40% of current equity, so it scales to $40 on $100 and $400 on $1,000. Wider stops, costs, existing exposure, and the estimated liquidation boundary can reduce size or reject a trade. This high-risk profile is paper-only; the normal 1% stop-risk profile remains in effect when the option is off. It does not apply to `mtf_30m_trend_15m_setup_5m_entry`, because that rule's 0.70 is not a calibrated probability. Config preview (does not start a run): `python main.py --mode paper --exchange kucoinfutures --strategy trend_sr_prob --timeframe 5m --symbols BTC/USDT ETH/USDT SOL/USDT --capital 100 --trend-sr-sizing --show-config`.
+
+Two additional **research-only, paper-only** rules are available through the multi-strategy registry: `liquidity_sweep_reversal` and `breakout_retest_continuation`. They derive estimated 1h support/resistance zones from confirmed OHLCV swings and equal-level clusters, plus prior UTC day/week highs and lows only when the source bucket is complete. They use completed 4h regime and 15m setup context, and require a 5m entry confirmation. The sweep rule looks for a failed move through a zone; the breakout rule looks for an accepted breakout and retest. Their fixed 0.50 values are ranking scores, not probabilities. They do not configure leverage, and they have not been evaluated on independent historical partitions. The engines reject live-mode configuration.
+
+`core/dual_probability.py` provides an offline research API for separate engine/direction logistic models with chronological training, calibration, a purged search tail and frozen validation evaluation. Input rows must carry pre-entry feature timestamps and post-entry target/stop outcome labels. LLM hypothesis records are rejected. This module is not connected to paper sizing: there are no qualifying historical samples or validation results for the new engines, so their trade score remains a fixed ranking value and leverage remains governed by existing caps.
 
 When the single-strategy MTF path returns HOLD, `strategy_skip_reasons` records its gate reason in the decision CSV. The multi-strategy engine keeps the reason with the strategy/timeframe label. This makes skipped setups inspectable; it does not relax any entry gate.
 
@@ -113,17 +72,18 @@ Verify CLI symbol/config syntax with python main.py --help before starting a run
 - `exchange.py`: CCXT connector and paper exchange, public candle/order-book access, paper order simulation.
 - `strategies.py`, `strategy_engine.py`, `indicators.py`: strategy definitions, registry, timeframe/entry gates, shared indicators.
 - `liquidity_engines.py`: separate experimental sweep/reversal and breakout/retest research rules, built from confirmed OHLCV swing zones.
+- `dual_probability.py`: offline, chronological engine/direction-specific target-first calibration; not wired to execution or leverage.
 - `trend_sr_prob.py`: strategy features, event/zone logic, linear PnL, trade outcome simulation, probability model, and research portfolio simulator.
 - `trend_sr_live.py`: paper-only model loading, strict input bridge, current setup, executable quote checks, and HOLD diagnostics.
 - `htf_context.py`: strict completed-candle 1h/4h/1d aggregation from 5m data; the `trend_sr_prob` paper path consumes its frames.
 - `trend_sr_sizing.py`, `replay_accounting.py`, `adaptive_leverage.py`: paper/research sizing, isolated liquidation estimates, funding, marks, and exposure calculations.
 - `fills.py`, `risk_manager.py`: shared stop/target fill helpers and bot risk/position management.
 - `data_coverage.py`, `research_data.py`, `research_provenance.py`: historical coverage, chronological windows, snapshots, and new research metadata.
-- `market_flow.py`, `whale_flow.py`, `coinlobster_provider.py`, `trend_sr_whale_proxy.py`: typed supplied market observations, optional disabled CoinLobster radar analytics, and explicitly labeled offline proxies; no default live feed.
 - `feedback_outbox.py`: local locked journal and ambiguous-delivery handling; no production sender is configured.
+- `trade_review_worker.py`: separate loopback-only Ollama worker for immutable paper-trade snapshots; never imported by the execution path.
 - `hold_diagnostics.py`: offline summaries of recorded HOLD/skip outcomes.
 - `backtester.py`, `walk_forward.py`: generic exploratory frame/cache interfaces plus validated formal entry points.
-- `state.py`: SQLite persistence for bot positions, trades, and results.
+- `state.py`: SQLite positions/trades plus immutable trade snapshots and idempotent review jobs.
 
 ### `evolve/`
 
@@ -170,7 +130,7 @@ Defaults are in `config/settings.py`. The main dataclasses and notable defaults 
 | Strategy | `active_strategy="ema_rsi_atr"`; GRU filter off. |
 | Risk | 1% risk per trade; 3% daily loss; 5% drawdown; 5 consecutive losses; 3 open positions; 30-minute hold cap; trailing and breakeven enabled. |
 | Adaptive leverage | Disabled; 1x–3x when explicitly enabled; 100 minimum historical OOS trades. |
-| Trend/SR sizing | Disabled; 0.25% base risk, 1% max risk, 7x–30x requested leverage bounds, 0.3% liquidation buffer. Paper-only. |
+| Trend/SR sizing | Disabled unless explicitly selected for `trend_sr_prob`; 7.5% base stop-risk rising to 10% at high model probability, 15x–20x probability-scaled leverage, and up to 40% portfolio margin with a 0.3% liquidation buffer. Paper-only and intentionally high-risk. |
 | Execution | Market entry default; maker-only default flag; max estimated slippage 0.3%; paper partial/rejection chances are simulation settings. |
 | Backtest | 0.04% maker, 0.06% taker, 0.05% slippage, zero funding by default. |
 | Bot mode | `paper` by default; `timeframes=["5m"]`; optional strategy/timeframe selections are in `BotConfig`. |
@@ -308,7 +268,7 @@ New model metadata records source/data hashes, parameters, costs, seed field, tr
 
 ## Safety and project status
 
-This is research and paper-trading software, not proof of profitability. Live trading is not certified. Exchange-specific liquidation equivalence is not established. Real whale feeds are not available unless a provider is explicitly configured and its observations verified. Passing tests proves only the tested software behavior under those fixtures and settings; it does not prove strategy performance or safety with funds.
+This is research and paper-trading software, not proof of profitability. Live trading is not certified. Exchange-specific liquidation equivalence is not established. Whale tracking and wallet hunting are removed. Passing tests proves only the tested software behavior under those fixtures and settings; it does not prove strategy performance or safety with funds.
 
 | Area | Status |
 |---|---|

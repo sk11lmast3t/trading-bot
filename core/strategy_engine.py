@@ -460,12 +460,20 @@ class StrategyEngine:
             return TradeSetup(Signal.HOLD), frame, timeframe, frame.index[-1]
         if opposing_trend:
             best.confidence = max(0.0, best.confidence - min(0.20, 0.05 * opposing_trend))
-        opposing = [item for item in candidates[1:] if item[0].signal != best.signal]
+        opposing = [item for item in candidates if item[0].signal != best.signal]
         agreeing = [item for item in candidates if item[0].signal == best.signal]
         if opposing:
             strongest_opposition = max(item[0].confidence for item in opposing)
             if strongest_opposition >= best.confidence * 0.85:
-                return TradeSetup(Signal.HOLD), frame, timeframe, frame.index[-1]
+                opposing_names = sorted({item[0].strategy_name for item in opposing})
+                reason = ("conflicting_long_short_setups:" + best.strategy_name + ":vs:" +
+                          ",".join(opposing_names))
+                self.last_rejection_reason[symbol] = reason
+                self.last_skip_reasons[symbol][best.strategy_name] = reason
+                for opponent, _, _ in opposing:
+                    self.last_skip_reasons[symbol][opponent.strategy_name] = reason
+                return TradeSetup(Signal.HOLD, strategy_name=best.strategy_name,
+                                  diagnostic_reason=reason), frame, timeframe, frame.index[-1]
             best.confidence = max(0.0, best.confidence - 0.10 * len(opposing))
         # Agreement is a score input only; it never modifies leverage.
         best.confidence = min(0.99, best.confidence + min(0.10, 0.025 * (len(agreeing) - 1)))

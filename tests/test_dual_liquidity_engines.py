@@ -7,6 +7,7 @@ from config.settings import BotConfig
 from core.liquidity_engines import (
     BreakoutRetestContinuationStrategy, LiquiditySweepReversalStrategy,
     LiquidityZone, MarketContext, confirmed_swings, detect_liquidity_zones,
+    market_structure,
 )
 from core.indicators import Indicators
 from core.strategies import Signal, get_strategy
@@ -127,7 +128,7 @@ def test_zone_metadata_comes_from_confirmed_1h_swings():
     zones = detect_liquidity_zones(frame, symbol="ETH/USDT:USDT")
     resistance = [zone for zone in zones if zone.side == "resistance"]
     assert resistance
-    clustered = max(resistance, key=lambda zone: zone.importance)
+    clustered = next(zone for zone in resistance if zone.kind == "equal_highs")
     assert clustered.symbol == "ETH/USDT:USDT"
     assert clustered.timeframe == "1h"
     assert clustered.created_at == index[10]
@@ -135,6 +136,52 @@ def test_zone_metadata_comes_from_confirmed_1h_swings():
     assert clustered.zone_age_bars >= 0
     assert clustered.lower < clustered.upper
     assert clustered.invalidated is False
+
+
+def test_market_structure_uses_confirmed_pivots_and_completed_close():
+    index = pd.date_range("2026-01-01", periods=30, freq="15min")
+    close = np.full(30, 100.0)
+    high = np.full(30, 101.0)
+    low = np.full(30, 99.0)
+    high[[5, 10, 15]] = [103.0, 105.0, 107.0]
+    low[[4, 9, 14]] = [97.0, 98.0, 99.0]
+    close[-1], high[-1] = 108.0, 109.0
+    frame = _frame(index, close, high=high, low=low)
+
+    structure = market_structure(frame)
+
+    assert structure is not None
+    assert structure.higher_highs and structure.higher_lows
+    assert structure.direction == 1
+    assert structure.bullish_break
+    assert not structure.bearish_break
+    assert structure.latest_confirmed_high == 107.0
+    assert structure.latest_confirmed_low == 98.0
+    assert structure.range_atr is not None
+
+
+def test_prior_day_and_week_levels_require_complete_utc_buckets():
+    index = pd.date_range("2026-12-15T00:00:00Z", periods=14 * 24, freq="1h")
+    close = np.full(len(index), 100.0)
+    high = np.full(len(index), 101.0)
+    low = np.full(len(index), 99.0)
+    high[13 * 24 + 4] = 103.0
+    low[13 * 24 + 7] = 97.0
+    frame = _frame(index, close, high=high, low=low)
+
+    zones = detect_liquidity_zones(frame, symbol="BTC/USDT:USDT")
+
+    kinds = {zone.kind for zone in zones}
+    assert {"previous_day_high", "previous_day_low",
+            "previous_week_high", "previous_week_low"} <= kinds
+    day_high = next(zone for zone in zones if zone.kind == "previous_day_high")
+    assert day_high.confirmed_at == pd.Timestamp("2026-12-29T00:00:00Z")
+    assert day_high.upper > 103.0
+
+    incomplete = frame.drop(index[8 * 24 + 3])
+    incomplete_kinds = {zone.kind for zone in detect_liquidity_zones(incomplete)}
+    assert "previous_day_high" in incomplete_kinds
+    assert "previous_week_high" not in incomplete_kinds
 
 
 @pytest.mark.parametrize("side", [1, -1], ids=["long", "short"])
@@ -146,6 +193,9 @@ def test_sweep_reversal_engine_has_mirrored_long_and_short_rules(monkeypatch, si
     assert setup.signal == (Signal.LONG if side > 0 else Signal.SHORT)
     assert setup.strategy_name == "liquidity_sweep_reversal"
     assert setup.confidence == 0.50  # fixed ranking score, never a calibrated probability
+    assert setup.metadata["engine"] == "liquidity_sweep_reversal"
+    assert setup.metadata["setup_zone_kind"]
+    assert setup.metadata["target_zone_id"]
     if side > 0:
         assert setup.stop_loss < setup.entry_price < setup.take_profit
     else:
@@ -161,6 +211,8 @@ def test_breakout_retest_engine_has_mirrored_long_and_short_rules(monkeypatch, s
     assert setup.signal == (Signal.LONG if side > 0 else Signal.SHORT)
     assert setup.strategy_name == "breakout_retest_continuation"
     assert setup.confidence == 0.50
+    assert setup.metadata["engine"] == "breakout_retest_continuation"
+    assert setup.metadata["setup_zone_id"]
     if side > 0:
         assert setup.stop_loss < setup.entry_price < setup.take_profit
     else:

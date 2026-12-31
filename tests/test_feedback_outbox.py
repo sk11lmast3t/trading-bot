@@ -82,7 +82,7 @@ def test_migrate_legacy_outbox_preserves_lines_without_sending(tmp_path):
     legacy = tmp_path / "trade_feedback_outbox.jsonl"
     rows = [
         {"channel": "trade-feedback", "ts": 1700000000.5, "text": MESSAGE},
-        {"channel": "whale-scout", "ts": 1700000001.5, "text": "other message"},
+        {"channel": "research-notes", "ts": 1700000001.5, "text": "other message"},
     ]
     original = "".join(json.dumps(r) + "\n" for r in rows)
     legacy.write_text(original, encoding="utf-8")

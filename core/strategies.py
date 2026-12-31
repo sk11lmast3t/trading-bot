@@ -28,7 +28,7 @@ class TradeSetup:
     def __init__(self, signal: Signal, entry_price: float = 0.0,
                  stop_loss: float = 0.0, take_profit: float = 0.0,
                  confidence: float = 0.0, strategy_name: str = "",
-                 diagnostic_reason: str = ""):
+                 diagnostic_reason: str = "", metadata: dict | None = None):
         self.signal = signal
         self.entry_price = entry_price
         self.stop_loss = stop_loss
@@ -36,6 +36,7 @@ class TradeSetup:
         self.confidence = confidence
         self.strategy_name = strategy_name
         self.diagnostic_reason = str(diagnostic_reason or "")
+        self.metadata = dict(metadata or {})
 
 
 class BaseStrategy:
@@ -530,11 +531,7 @@ def get_strategy(config) -> BaseStrategy:
         if config.mode != "paper":
             raise ValueError("trend_sr_prob is registered for paper mode only")
         from core.trend_sr_live import TrendSrProbStrategy
-        flow_provider = None
-        if getattr(config.strategy, "coinlobster_enabled", False):
-            from core.coinlobster_provider import provider_from_environment
-            flow_provider = provider_from_environment(enabled=True)
-        return TrendSrProbStrategy(config, flow_provider=flow_provider)
+        return TrendSrProbStrategy(config)
     if name in {"liquidity_sweep_reversal", "breakout_retest_continuation"}:
         from core.liquidity_engines import (
             BreakoutRetestContinuationStrategy, LiquiditySweepReversalStrategy,
