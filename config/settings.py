@@ -51,6 +51,7 @@ class ScalpingConfig:
 @dataclass
 class StrategyConfig:
     active_strategy: str = "ema_rsi_atr"     # combined, kairi_disparity, crypto_laggard, ema_rsi_atr, momentum_scalper, grid_scalper, orderbook_imbalance
+    trend_sr_model_path: str = "models/trend_sr_prob_model.json"
     
     # EMA / Momentum parameters
     ema_fast: int = 8

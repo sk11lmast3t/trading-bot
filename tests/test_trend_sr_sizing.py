@@ -80,6 +80,8 @@ def test_flag_gating_and_defaults():
     assert cfg.trend_sr_sizing.lev_min == pytest.approx(15.0)
     assert cfg.trend_sr_sizing.lev_max == pytest.approx(20.0)
     assert cfg.trend_sr_sizing.max_margin_allocation_pct == pytest.approx(0.40)
+    assert main.effective_config_summary(cfg)["PAPER LEVERAGE MODE"] == (
+        "probability-based 15x to 20x on accepted trend_sr_prob entries")
     cfg2 = main.build_config_from_args(ARGS + ["--trend-sr-sizing", "--max-position-notional-pct", "0.6"],
                                        environ={})
     assert cfg2.risk.max_position_size_pct == pytest.approx(0.60)
@@ -88,6 +90,23 @@ def test_flag_gating_and_defaults():
     for extra in bad:
         with pytest.raises(SystemExit):
             main.build_config_from_args(ARGS + extra + ["--trend-sr-sizing"], environ={})
+
+
+def test_strategy_uses_explicit_model_path(monkeypatch):
+    from core import trend_sr_live
+    seen = []
+
+    class StubStrategy:
+        def __init__(self, config, model_path=None):
+            seen.append((config.mode, model_path))
+
+    monkeypatch.setattr(trend_sr_live, "TrendSrProbStrategy", StubStrategy)
+    cfg = main.build_config_from_args(
+        ARGS + ["--trend-sr-sizing", "--trend-sr-model-path", "models/session.json"],
+        environ={})
+    from core.strategies import get_strategy
+    get_strategy(cfg)
+    assert seen == [("paper", "models/session.json")]
 
 
 def _exchange(cfg, balance=100.0):

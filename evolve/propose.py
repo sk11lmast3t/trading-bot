@@ -36,7 +36,7 @@ def _read_llm_file(path=LLM_ENV_PATH):
 def llm_config(path=LLM_ENV_PATH, environ=None):
     file_values = _read_llm_file(path)
     environ = os.environ if environ is None else environ
-    api_style = file_values.get("LLM_API_STYLE", "openai").strip().lower()
+    api_style = environ.get("LLM_API_STYLE", file_values.get("LLM_API_STYLE", "openai")).strip().lower()
     if api_style not in {"openai", "ollama-native"}:
         raise RuntimeError("LLM_API_STYLE must be openai or ollama-native")
     key = file_values.get("LLM_API_KEY", "")

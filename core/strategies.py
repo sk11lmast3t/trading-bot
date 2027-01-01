@@ -531,7 +531,8 @@ def get_strategy(config) -> BaseStrategy:
         if config.mode != "paper":
             raise ValueError("trend_sr_prob is registered for paper mode only")
         from core.trend_sr_live import TrendSrProbStrategy
-        return TrendSrProbStrategy(config)
+        return TrendSrProbStrategy(config, model_path=getattr(
+            config.strategy, "trend_sr_model_path", None))
     if name in {"liquidity_sweep_reversal", "breakout_retest_continuation"}:
         from core.liquidity_engines import (
             BreakoutRetestContinuationStrategy, LiquiditySweepReversalStrategy,
