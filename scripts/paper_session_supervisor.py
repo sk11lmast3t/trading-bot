@@ -8,6 +8,7 @@ or enable them.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -51,19 +52,64 @@ def _check_ollama(model: str, base_url: str, timeout: float = 5.0) -> None:
         raise RuntimeError("configured local review model is not installed in Ollama")
 
 
-def _check_strategy_artifact(trailing: list[str]) -> None:
+def _strategy_name(trailing: list[str]) -> str | None:
     strategy = None
     for index, arg in enumerate(trailing):
         if arg == "--strategy" and index + 1 < len(trailing):
             strategy = trailing[index + 1]
         elif arg.startswith("--strategy="):
             strategy = arg.split("=", 1)[1]
-    if strategy == "trend_sr_prob" or "--trend-sr-sizing" in trailing:
-        model_path = ROOT / "models" / "trend_sr_prob_model.json"
-        if not model_path.is_file():
-            raise RuntimeError("trend_sr_prob needs models/trend_sr_prob_model.json; no model was found")
-        from core.trend_sr_live import load_model
-        load_model(str(model_path))
+    return strategy
+
+
+def _explicit_model_path(trailing: list[str]) -> str | None:
+    model_path = None
+    for index, arg in enumerate(trailing):
+        if arg == "--trend-sr-model-path" and index + 1 < len(trailing):
+            model_path = trailing[index + 1]
+        elif arg.startswith("--trend-sr-model-path="):
+            model_path = arg.split("=", 1)[1]
+    return model_path
+
+
+def _validated_model(path: Path):
+    if not path.is_file():
+        raise RuntimeError(f"trend_sr_prob model was not found: {path}")
+    from core.trend_sr_live import load_model
+    model = load_model(str(path))
+    source_hashes = (model.meta.get("research_identity") or {}).get("source_sha256") or {}
+    if not source_hashes:
+        raise RuntimeError("trend_sr_prob model has no source provenance; retrain it from current code")
+    for relative, expected in source_hashes.items():
+        source = ROOT / relative
+        if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != expected:
+            raise RuntimeError("trend_sr_prob model source provenance differs from this code; retrain it")
+    return model
+
+
+def _prepare_strategy_model(session_id: str, trailing: list[str], data_dir: Path) -> list[str]:
+    strategy = _strategy_name(trailing)
+    if "--trend-sr-sizing" in trailing and strategy != "trend_sr_prob":
+        raise ValueError("--trend-sr-sizing requires --strategy trend_sr_prob")
+    if strategy != "trend_sr_prob":
+        return trailing
+    raw_path = _explicit_model_path(trailing)
+    if raw_path:
+        selected = Path(raw_path)
+        selected = selected if selected.is_absolute() else ROOT / selected
+        _validated_model(selected)
+        return trailing
+    selected = ROOT / "models" / f"trend_sr_prob_paper_{session_id}.json"
+    if selected.exists():
+        raise FileExistsError(f"paper-session model already exists: {selected}")
+    command = [sys.executable, "-B", "scripts/train_trend_sr_prob.py", "--data",
+               str(data_dir), "--out", str(selected)]
+    print("Training a session-specific trend_sr_prob model from the SEARCH partition.", flush=True)
+    result = subprocess.run(command, cwd=ROOT, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"trend_sr_prob SEARCH training failed with exit code {result.returncode}")
+    _validated_model(selected)
+    return [*trailing, "--trend-sr-model-path", str(selected)]
 
 
 def _pending_reviews(database: Path) -> int:
@@ -218,11 +264,11 @@ def run_session(session_id: str, trailing: list[str], *, review_model: str,
                 duration_seconds: float = 86400.0) -> int:
     bot_args = _bot_args(session_id, trailing)
     _check_ollama(review_model, ollama_url)
-    _check_strategy_artifact(trailing)
     database = ROOT / "data" / "paper_sessions" / f"paper_{session_id}.db"
     snapshot = ROOT / "data" / "paper_sessions" / f"paper_{session_id}.state.json"
     if database.exists() or snapshot.exists():
         raise FileExistsError("paper session already exists; choose a new session id")
+    trailing = _prepare_strategy_model(session_id, trailing, evolve_data)
 
     env = os.environ.copy()
     env["PAPER_REVIEW_MODEL"] = review_model

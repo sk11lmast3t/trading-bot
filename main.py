@@ -3031,6 +3031,8 @@ def build_config_from_args(argv=None, environ=None):
                         help="Paper only, opt-in, off by default: for --strategy trend_sr_prob size entries "
                              "from model probability (65%%-70%% band), 15x-20x leverage and up to 40%% "
                              "portfolio margin. Stop-risk is capped at 10%% and liquidation checks apply.")
+    parser.add_argument("--trend-sr-model-path", default=None,
+                        help="trend_sr_prob paper model JSON path (default: models/trend_sr_prob_model.json)")
     parser.add_argument("--trend-sr-min-leverage", type=float, default=15.0,
                         help="With --trend-sr-sizing: minimum requested leverage (default 15x).")
     parser.add_argument("--trend-sr-max-leverage", type=float, default=20.0,
@@ -3162,6 +3164,8 @@ def build_config_from_args(argv=None, environ=None):
         if args.strategy.startswith("candidate:") and requested_mode != "paper":
             raise SystemExit("Candidate strategies are available only in paper mode.")
         cfg.strategy.active_strategy = args.strategy
+    if args.trend_sr_model_path:
+        cfg.strategy.trend_sr_model_path = args.trend_sr_model_path
     if args.symbols:
         symbols = [symbol.strip() for value in args.symbols
                    for symbol in value.split(",") if symbol.strip()]
@@ -3473,6 +3477,7 @@ def effective_config_summary(cfg):
             f"{cfg.trend_sr_sizing.lev_max:g}x on accepted trend_sr_prob entries"
             if getattr(cfg.trend_sr_sizing, "enabled", False) else
             ("adaptive historical-OOS" if cfg.adaptive_leverage.enabled else "fixed 1x")),
+        "TREND SR MODEL PATH": str(cfg.strategy.trend_sr_model_path),
         "ADAPTIVE LEVERAGE": bool(cfg.adaptive_leverage.enabled),
         "MIN LEVERAGE": float(effective_min_leverage),
         "MAX LEVERAGE": float(effective_max_leverage),

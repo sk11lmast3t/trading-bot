@@ -92,6 +92,23 @@ def test_flag_gating_and_defaults():
             main.build_config_from_args(ARGS + extra + ["--trend-sr-sizing"], environ={})
 
 
+def test_strategy_uses_explicit_model_path(monkeypatch):
+    from core import trend_sr_live
+    seen = []
+
+    class StubStrategy:
+        def __init__(self, config, model_path=None):
+            seen.append((config.mode, model_path))
+
+    monkeypatch.setattr(trend_sr_live, "TrendSrProbStrategy", StubStrategy)
+    cfg = main.build_config_from_args(
+        ARGS + ["--trend-sr-sizing", "--trend-sr-model-path", "models/session.json"],
+        environ={})
+    from core.strategies import get_strategy
+    get_strategy(cfg)
+    assert seen == [("paper", "models/session.json")]
+
+
 def _exchange(cfg, balance=100.0):
     ex = PaperExchange.__new__(PaperExchange)
     ex.config, ex.exec_cfg, ex._balance, ex._balance_source = cfg, cfg.execution, balance, None

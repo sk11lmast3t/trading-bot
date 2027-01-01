@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -55,16 +56,64 @@ def test_ollama_check_refuses_remote_endpoint():
         supervisor._check_ollama("qwen-test", "http://example.com:11434")
 
 
-def test_probability_strategy_requires_its_own_model(monkeypatch, tmp_path):
+def test_probability_strategy_without_default_model_trains_or_refuses(monkeypatch, tmp_path):
     monkeypatch.setattr(supervisor, "ROOT", tmp_path)
-    with pytest.raises(RuntimeError, match="trend_sr_prob_model.json"):
-        supervisor._check_strategy_artifact(["--strategy", "trend_sr_prob", "--trend-sr-sizing"])
+    monkeypatch.setattr(supervisor.subprocess, "run",
+                        lambda *args, **kwargs: type("Result", (), {"returncode": 1})())
+    with pytest.raises(RuntimeError, match="SEARCH training failed"):
+        supervisor._prepare_strategy_model(
+            "run_1", ["--strategy", "trend_sr_prob", "--trend-sr-sizing"], tmp_path / "data")
 
 
 def test_mtf_fixed_score_does_not_require_probability_model(monkeypatch, tmp_path):
     monkeypatch.setattr(supervisor, "ROOT", tmp_path)
-    supervisor._check_strategy_artifact(
-        ["--strategy", "mtf_30m_trend_15m_setup_5m_entry"])
+    args = ["--strategy", "mtf_30m_trend_15m_setup_5m_entry"]
+    assert supervisor._prepare_strategy_model("run_1", args, tmp_path / "data") == args
+
+
+def test_probability_strategy_accepts_explicit_model_path(monkeypatch, tmp_path):
+    model = tmp_path / "provided_model.json"
+    model.write_text("{}", encoding="utf-8")
+    root = tmp_path / "repo"
+    (root / "core").mkdir(parents=True)
+    source = root / "core" / "x.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(supervisor, "ROOT", root)
+    from core import trend_sr_live
+    expected = supervisor.hashlib.sha256(source.read_bytes()).hexdigest()
+    fake = type("Model", (), {"meta": {"research_identity": {
+        "source_sha256": {"core/x.py": expected}}}})()
+    monkeypatch.setattr(trend_sr_live, "load_model", lambda path: fake)
+    args = [
+        "--strategy", "trend_sr_prob", "--trend-sr-sizing",
+        "--trend-sr-model-path", str(model)]
+    assert supervisor._prepare_strategy_model("run_1", args, tmp_path / "data") == args
+
+
+def test_supervisor_trains_session_specific_search_model(monkeypatch, tmp_path):
+    root = tmp_path / "repo"
+    (root / "models").mkdir(parents=True)
+    (root / "core").mkdir()
+    source = root / "core" / "x.py"
+    source.write_text("x = 2\n", encoding="utf-8")
+    expected = supervisor.hashlib.sha256(source.read_bytes()).hexdigest()
+    monkeypatch.setattr(supervisor, "ROOT", root)
+    from core import trend_sr_live
+    monkeypatch.setattr(trend_sr_live, "load_model", lambda path: type("Model", (), {
+        "meta": {"research_identity": {"source_sha256": {"core/x.py": expected}}}})())
+    seen = []
+
+    def train(command, **kwargs):
+        seen.append((command, kwargs))
+        Path(command[command.index("--out") + 1]).write_text("{}", encoding="utf-8")
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(supervisor.subprocess, "run", train)
+    args = ["--strategy", "trend_sr_prob", "--trend-sr-sizing"]
+    prepared = supervisor._prepare_strategy_model("run_7", args, tmp_path / "data")
+    assert prepared[-2] == "--trend-sr-model-path"
+    assert prepared[-1].endswith("trend_sr_prob_paper_run_7.json")
+    assert seen[0][0][2:4] == ["scripts/train_trend_sr_prob.py", "--data"]
 
 
 def test_pending_reviews_uses_read_only_database(tmp_path):
