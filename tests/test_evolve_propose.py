@@ -339,6 +339,17 @@ def test_ollama_native_config_is_local_and_needs_no_api_key(tmp_path, monkeypatc
         propose.llm_config(str(env_file), {})
 
 
+def test_ollama_native_config_can_be_selected_from_supervisor_environment(tmp_path):
+    cfg = propose.llm_config(str(tmp_path / "missing.llm_env"), {
+        "LLM_API_STYLE": "ollama-native",
+        "LLM_BASE_URL": "http://127.0.0.1:11434",
+        "LLM_MODEL": "qwen3.5:2b-hermes-64k",
+    })
+    assert cfg["api_style"] == "ollama-native"
+    assert cfg["api_key"] == ""
+    assert cfg["model"] == "qwen3.5:2b-hermes-64k"
+
+
 def test_ollama_native_completion_uses_nonthinking_local_api(tmp_path, monkeypatch):
     import json
     from io import BytesIO

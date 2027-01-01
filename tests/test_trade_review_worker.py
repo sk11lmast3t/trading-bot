@@ -81,3 +81,15 @@ def test_worker_processes_one_durable_job_and_persists_traceable_report(tmp_path
     assert report["observed_facts"]["net_pnl"] == 0.2
     assert report["analysis_kind"] == worker.ANALYSIS_KIND
     assert report["limitations"]
+
+
+def test_worker_cli_selects_explicit_session_database(monkeypatch, tmp_path):
+    seen = []
+    database = tmp_path / "paper_session.db"
+    monkeypatch.setattr(state, "DB_PATH", state.DB_PATH)
+    monkeypatch.setenv("PAPER_REVIEW_MODEL", "qwen-test")
+    monkeypatch.setattr(worker, "local_ollama_url",
+                        lambda value=None: "http://127.0.0.1:11434/api/chat")
+    monkeypatch.setattr(worker, "process_one", lambda: seen.append(state.DB_PATH) or False)
+    assert worker.main(["--once", "--database", str(database)]) == 0
+    assert seen == [database]

@@ -142,9 +142,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Process durable paper trade reviews with local Ollama")
     parser.add_argument("--once", action="store_true", help="process at most one review and exit")
     parser.add_argument("--poll-seconds", type=float, default=10.0)
+    parser.add_argument("--database", help="SQLite database for one isolated paper session")
     args = parser.parse_args(argv)
     if not 0.5 <= args.poll_seconds <= 3600:
         parser.error("--poll-seconds must be between 0.5 and 3600")
+    if args.database:
+        state.set_database(args.database)
     local_ollama_url()
     if not os.environ.get("PAPER_REVIEW_MODEL"):
         parser.error("PAPER_REVIEW_MODEL is not set")

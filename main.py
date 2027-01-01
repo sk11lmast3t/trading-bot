@@ -3468,6 +3468,11 @@ def effective_config_summary(cfg):
         "MAX POSITION NOTIONAL": float(cfg.scalping.initial_capital * pct),
         "MAX POSITION NOTIONAL PCT": float(pct),
         "LEVERAGE": float(cfg.scalping.leverage),
+        "PAPER LEVERAGE MODE": (
+            f"probability-based {cfg.trend_sr_sizing.lev_min:g}x to "
+            f"{cfg.trend_sr_sizing.lev_max:g}x on accepted trend_sr_prob entries"
+            if getattr(cfg.trend_sr_sizing, "enabled", False) else
+            ("adaptive historical-OOS" if cfg.adaptive_leverage.enabled else "fixed 1x")),
         "ADAPTIVE LEVERAGE": bool(cfg.adaptive_leverage.enabled),
         "MIN LEVERAGE": float(effective_min_leverage),
         "MAX LEVERAGE": float(effective_max_leverage),
