@@ -377,6 +377,7 @@ def test_ollama_native_completion_uses_nonthinking_local_api(tmp_path, monkeypat
         seen["url"] = request.full_url
         seen["payload"] = json.loads(request.data)
         seen["authorization"] = request.get_header("Authorization")
+        seen["timeout"] = timeout
         return Response()
 
     monkeypatch.setattr(propose.urllib.request, "urlopen", fake_urlopen)
@@ -387,3 +388,4 @@ def test_ollama_native_completion_uses_nonthinking_local_api(tmp_path, monkeypat
     assert seen["url"] == "http://localhost:11434/api/chat"
     assert seen["payload"]["think"] is False
     assert seen["authorization"] is None
+    assert seen["timeout"] == 300

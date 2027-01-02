@@ -46,6 +46,7 @@ from core.adaptive_leverage import build_paper_trade_plan, portfolio_snapshot
 from core.trend_sr_sizing import plan_entry as plan_trend_sr_entry
 from core.trend_sr_early_exit import (early_exit_due, estimate_net_pnl, stagnation_due,
                                       stop_risk as early_exit_stop_risk)
+from core.signal_funnel import complete_funnel, record_stage
 from core.strategy_engine import (
     STRATEGIES, StrategyEngine, estimate_reward_cost,
     is_timeframe_compatible, resolve_selection, timeframe_minutes,
@@ -92,7 +93,8 @@ DECISION_FIELDS = [
     "remaining_portfolio_exposure", "used_margin", "available_margin",
     "available_account_equity", "remaining_margin_capacity", "portfolio_heat",
     "portfolio_heat_pct", "total_margin_used",
-    "gross_exposure_pct", "strategy_skip_reasons",
+    "gross_exposure_pct", "strategy_skip_reasons", "engine_id", "setup_id",
+    "primary_rejection_reason", "signal_funnel_json",
     "total_gross_exposure", "unrealized_pnl", "funding_cost",
 ]
 
@@ -581,6 +583,18 @@ class UnifiedCryptoBot:
             return
         decision = None
         decision_written = False
+        funnel_events = []
+        engine_id = "strategy_engine" if getattr(self, "strategy_engine", None) else "single_strategy"
+        strategy_id = getattr(getattr(self, "strategy", None), "name", "unknown_strategy")
+        setup_id = None
+        direction = None
+        primary_rejection = None
+
+        def funnel(stage, passed, reason=None, values=None):
+            record_stage(funnel_events, stage=stage, passed=passed, symbol=symbol,
+                         strategy_id=strategy_id, engine_id=engine_id,
+                         setup_id=setup_id, direction=direction,
+                         reason=reason, values=values)
 
         def finish_decision(status, **values):
             nonlocal decision_written
@@ -588,6 +602,13 @@ class UnifiedCryptoBot:
                 return
             decision["status"] = status
             decision.update(values)
+            if status.startswith("skipped:") or status.startswith("unknown:"):
+                decision["primary_rejection_reason"] = (
+                    primary_rejection or status.split(":", 1)[1])
+            complete_funnel(funnel_events, symbol=symbol, strategy_id=strategy_id,
+                            engine_id=engine_id, setup_id=setup_id, direction=direction)
+            decision["signal_funnel_json"] = json.dumps(
+                funnel_events, sort_keys=True, separators=(",", ":"), allow_nan=False)
             self._append_decision(decision)
             decision_written = True
 
@@ -598,6 +619,8 @@ class UnifiedCryptoBot:
                 pass
             return
         try:
+            funnel("evaluation_started", True,
+                   values={"mode": self.config.mode, "timeframe": self.config.scalping.timeframe})
             # 1-3. Fetch completed bars, calculate indicators once, and arbitrate
             # selected strategy/timeframe signals. The legacy single strategy path remains.
             selected_timeframe = self.config.scalping.timeframe
@@ -606,6 +629,14 @@ class UnifiedCryptoBot:
                 setup, df, selected_timeframe, completed_bar = strategy_engine.evaluate(
                     self.exchange, symbol)
                 if df is None or completed_bar is None:
+                    reason = (getattr(strategy_engine, "last_rejection_reason", {}).get(symbol)
+                              or "no candle data returned")
+                    decision = {"ts": self._clock_utc().isoformat(), "symbol": symbol,
+                                "strategy": ",".join(strategy_engine.strategy_names),
+                                "timeframe": selected_timeframe, "signal": "HOLD",
+                                "engine_id": engine_id}
+                    funnel("fresh_market_data", False, reason)
+                    finish_decision("skipped:data:" + str(reason))
                     return
             else:
                 lookback = int(getattr(self.strategy, "lookback_bars", 300))
@@ -613,9 +644,23 @@ class UnifiedCryptoBot:
                 df = self.exchange.fetch_ohlcv(symbol, selected_timeframe, fetch_limit)
                 if df is None:
                     logger.error("[%s] Candle fetch failed; skipping this bar", symbol)
+                    decision = {"ts": self._clock_utc().isoformat(), "symbol": symbol,
+                                "strategy": strategy_id, "timeframe": selected_timeframe,
+                                "signal": "HOLD", "engine_id": engine_id}
+                    funnel("fresh_market_data", False, "candle_fetch_failed",
+                           {"requested_bars": fetch_limit})
+                    finish_decision("skipped:data:candle_fetch_failed")
                     return
                 if len(df) < 30:
                     logger.info("[%s] Only %s candles available; skipping this bar", symbol, len(df))
+                    decision = {"ts": self._clock_utc().isoformat(), "symbol": symbol,
+                                "strategy": strategy_id, "timeframe": selected_timeframe,
+                                "signal": "HOLD", "engine_id": engine_id}
+                    funnel("fresh_market_data", True,
+                           values={"available_bars": len(df), "requested_bars": fetch_limit})
+                    funnel("sufficient_candle_history", False, "too_few_candles",
+                           {"available_bars": len(df), "minimum": 30})
+                    finish_decision("skipped:data:too_few_candles")
                     return
                 df = df.iloc[:-1]
                 completed_bar = df.index[-1]
@@ -630,6 +675,32 @@ class UnifiedCryptoBot:
                                       else None)
                 setup = (analyze_for_symbol(df, symbol) if callable(analyze_for_symbol)
                          else self.strategy.analyze(df))
+            strategy_id = setup.strategy_name or getattr(self.strategy, "name", strategy_id)
+            get_strategy_diagnostic = getattr(self.strategy, "diagnostic_for_symbol", None)
+            strategy_diag = (get_strategy_diagnostic(symbol)
+                             if callable(get_strategy_diagnostic) and not strategy_engine else {})
+            if isinstance(strategy_diag, dict):
+                funnel_events.extend(strategy_diag.get("events", []))
+                setup_id = strategy_diag.get("setup_id")
+                primary_rejection = strategy_diag.get("primary_rejection_reason")
+            elif strategy_engine:
+                primary_rejection = strategy_engine.last_rejection_reason.get(symbol)
+            direction = (setup.signal.value if setup.signal in (Signal.LONG, Signal.SHORT)
+                         else None)
+            if strategy_engine:
+                skip_reasons = strategy_engine.last_skip_reasons.get(symbol, {})
+                passed = setup.signal in (Signal.LONG, Signal.SHORT)
+                funnel("candidate_setup_detected", passed,
+                       None if passed else json.dumps(skip_reasons, sort_keys=True),
+                       {"strategy_skip_reasons": skip_reasons})
+            else:
+                funnel("strategy_signal", setup.signal in (Signal.LONG, Signal.SHORT),
+                       None if setup.signal in (Signal.LONG, Signal.SHORT)
+                       else (strategy_diag.get("primary_rejection_reason") or "hold"),
+                       {"signal": setup.signal.value,
+                        "probability": strategy_diag.get("probability") if isinstance(strategy_diag, dict) else None,
+                        "probability_threshold": strategy_diag.get("probability_threshold") if isinstance(strategy_diag, dict) else None,
+                        "expected_value_r": strategy_diag.get("expected_value_r") if isinstance(strategy_diag, dict) else None})
             entry_error = None
             if (self.config.mode == "paper" and getattr(setup, "strategy_name", "") == "trend_sr_prob"
                     and setup.signal in (Signal.LONG, Signal.SHORT)):
@@ -651,6 +722,8 @@ class UnifiedCryptoBot:
                 "tp": setup.take_profit,
                 "balance_after": self.risk_manager.current_balance,
                 "signal_confidence": setup.confidence,
+                "engine_id": engine_id,
+                "setup_id": setup_id,
                 "setup_metadata": json.dumps(
                     getattr(setup, "metadata", {}) or {}, sort_keys=True,
                     separators=(",", ":"), allow_nan=False,
@@ -660,8 +733,15 @@ class UnifiedCryptoBot:
                 decision.update(self._decision_context(symbol, completed_bar, df))
             decision["timeframe"] = selected_timeframe
             if entry_error:
+                funnel("executable_quote", False, entry_error,
+                       {"entry": setup.entry_price, "stop": setup.stop_loss,
+                        "target": setup.take_profit})
                 finish_decision(f"skipped:{entry_error}")
                 return
+            if setup.signal in (Signal.LONG, Signal.SHORT) and not entry_error:
+                funnel("executable_quote", True,
+                       values={"entry": setup.entry_price, "stop": setup.stop_loss,
+                               "target": setup.take_profit})
             if strategy_engine:
                 decision["strategy_skip_reasons"] = json.dumps(
                     strategy_engine.last_skip_reasons.get(symbol, {}), sort_keys=True)
@@ -690,6 +770,9 @@ class UnifiedCryptoBot:
             if setup.signal in (Signal.LONG, Signal.SHORT):
                 cost_estimate = estimate_reward_cost(setup, self.config)
                 decision.update(cost_estimate)
+                funnel("minimum_reward_risk", bool(cost_estimate["allowed"]),
+                       None if cost_estimate["allowed"] else "cost_or_minimum_reward_rejected",
+                       cost_estimate)
                 if not cost_estimate["allowed"]:
                     finish_decision(
                         f"skipped:cost:net_reward_{cost_estimate['expected_net_reward_pct']:.4f}%"
@@ -697,8 +780,17 @@ class UnifiedCryptoBot:
                     return
 
             # 4. Optional GRU Deep Learning Directional Filter
-            if self.config.strategy.use_gru_filter and self.gru_predictor is not None and self.gru_predictor.model is not None:
-                predicted_price = self.gru_predictor.predict_next_price(df)
+            gru_enabled = bool(self.config.strategy.use_gru_filter)
+            gru_predictor = getattr(self, "gru_predictor", None)
+            gru_available = (gru_predictor is not None and
+                             getattr(gru_predictor, "model", None) is not None)
+            if not gru_enabled:
+                funnel("gru_filter", True, "disabled", {"enabled": False})
+            elif not gru_available:
+                funnel("gru_filter", False, "configured_model_unavailable",
+                       {"enabled": True, "model_available": False})
+            if gru_enabled and gru_available:
+                predicted_price = gru_predictor.predict_next_price(df)
                 if predicted_price is not None:
                     curr_price = df['close'].iloc[-1]
                     if setup.signal == Signal.LONG and predicted_price < curr_price:
@@ -715,10 +807,16 @@ class UnifiedCryptoBot:
                             self.last_rejection_log[(symbol, "gru_short")] = time.time()
                         finish_decision("skipped:gru_filter:short")
                         return
+                if setup.signal in (Signal.LONG, Signal.SHORT):
+                    funnel("gru_filter", True, values={"enabled": True,
+                           "model_available": True, "predicted_price": predicted_price})
 
             # 5. Risk Governor Verification
             now = getattr(self, "clock", datetime.now)()
             can_trade, reason = self.risk_manager.can_trade(now)
+            funnel("risk_governor", bool(can_trade), None if can_trade else str(reason),
+                   {"current_equity": self.risk_manager.current_equity(),
+                    "daily_pnl": getattr(self.risk_manager, "daily_pnl", None)})
             if not can_trade:
                 last_time = self.last_rejection_log.get((symbol, reason), 0)
                 if time.time() - last_time > 300:  # Log at most once per 5 minutes per reason
@@ -730,7 +828,11 @@ class UnifiedCryptoBot:
                 self.last_rejection_log.pop((symbol, reason), None)
 
             # 6. Check existing positions (No Averaging Down)
-            if self.exchange.get_position(symbol):
+            existing_position = self.exchange.get_position(symbol)
+            funnel("existing_symbol_position", not bool(existing_position),
+                   "position_already_open" if existing_position else None,
+                   {"has_position": bool(existing_position)})
+            if existing_position:
                 finish_decision("skipped:position_open")
                 return
 
@@ -739,6 +841,11 @@ class UnifiedCryptoBot:
             if (self.config.adaptive_leverage.enabled or
                     self.config.portfolio_profit_target_enabled):
                 open_position_limit = min(open_position_limit, 1)
+            positions_allowed = len(self.risk_manager.open_positions) < open_position_limit
+            funnel("maximum_open_positions", positions_allowed,
+                   None if positions_allowed else "maximum_open_positions_reached",
+                   {"open_positions": len(self.risk_manager.open_positions),
+                    "limit": open_position_limit})
             if len(self.risk_manager.open_positions) >= open_position_limit:
                 logger.info(f"[{symbol}] {setup.signal.value} skipped: max open positions reached")
                 finish_decision("skipped:max_positions")
@@ -753,6 +860,21 @@ class UnifiedCryptoBot:
             if (getattr(getattr(self.config, "trend_sr_sizing", None), "enabled", False)
                     and self.config.mode == "paper"):
                 trend_plan = plan_trend_sr_entry(self.config, self.risk_manager, setup)
+                funnel("position_sizing", bool(trend_plan.get("allowed")),
+                       None if trend_plan.get("allowed") else trend_plan.get("reason"),
+                       {key: trend_plan.get(key) for key in
+                        ("p", "ev", "quantity", "notional", "margin", "leverage",
+                         "risk_frac", "stop_frac", "liquidation_distance")})
+                liq_reason = str(trend_plan.get("reason") or "")
+                liq_rejected = any(token in liq_reason for token in
+                                   ("liquidation", "leverage", "stop_cannot_support"))
+                funnel("leverage_liquidation_safety",
+                       True if trend_plan.get("allowed") else
+                       (False if liq_rejected else None),
+                       None if trend_plan.get("allowed") else
+                       (liq_reason if liq_rejected else "not_evaluated:earlier_sizing_rejection"),
+                       {key: trend_plan.get(key) for key in
+                        ("leverage", "stop_frac", "liquidation_distance")})
                 if not trend_plan.get("allowed"):
                     finish_decision(f"skipped:trend_sr_sizing:{trend_plan.get('reason')}")
                     return
@@ -832,8 +954,12 @@ class UnifiedCryptoBot:
                     if size < base_size:
                         rr_note += f", risk-based size {base_size:.6f} trimmed to {size:.6f}"
             if size <= 0:
+                funnel("position_sizing", False, "zero_size", {"quantity": size})
                 finish_decision("skipped:zero_size")
                 return
+            funnel("position_sizing", True,
+                   values={"quantity": size, "notional": setup.entry_price * size,
+                           "selected_leverage": selected_leverage})
 
             # 8. Portfolio Heat Check
             notional_value = setup.entry_price * size
@@ -847,6 +973,8 @@ class UnifiedCryptoBot:
                 planned_stop_risk = (abs(setup.entry_price - setup.stop_loss)
                                      + cost_per_unit) * size
             if notional_value > max_position_notional + 1e-9:
+                funnel("portfolio_position_cap", False, "max_position_notional",
+                       {"notional": notional_value, "maximum": max_position_notional})
                 logger.info("[%s] %s skipped: position notional %.8f exceeds configured maximum %.8f",
                             symbol, setup.signal.value, notional_value, max_position_notional)
                 finish_decision("skipped:max_position_notional")
@@ -857,9 +985,20 @@ class UnifiedCryptoBot:
                     "long" if setup.signal == Signal.LONG else "short")
                 decision["planned_stop_loss_risk"] = planned_stop_risk
                 if not stop_ok:
+                    funnel("stop_risk_budget", False, str(stop_reason),
+                           {"planned_stop_risk": planned_stop_risk,
+                            "equity": self.risk_manager.current_equity()})
                     finish_decision(f"skipped:stop_risk:{stop_reason}")
                     return
+                funnel("stop_risk_budget", True,
+                       values={"planned_stop_risk": planned_stop_risk,
+                               "equity": self.risk_manager.current_equity()})
             heat_ok, heat_reason = self.risk_manager.check_portfolio_heat(symbol, notional_value)
+            funnel("portfolio_exposure_and_heat", bool(heat_ok),
+                   None if heat_ok else str(heat_reason),
+                   {"notional": notional_value,
+                    "current_gross_exposure": getattr(self.risk_manager, "gross_exposure", None),
+                    "portfolio_heat": getattr(self.risk_manager, "portfolio_heat", None)})
             if not heat_ok:
                 logger.info(f"[{symbol}] {setup.signal.value} rejected by Portfolio Heat: {heat_reason}")
                 finish_decision(f"skipped:portfolio_heat:{heat_reason}")
@@ -976,6 +1115,28 @@ class UnifiedCryptoBot:
                     order_params["leverage"] = selected_leverage
                 entry_order = self.exchange.create_market_order(symbol, side, size, order_params)
                 audit(symbol, side, size, setup.entry_price, getattr(entry_order,'id',None) or getattr(entry_order,'order_id',None) or (entry_order.get('id') if isinstance(entry_order,dict) else None))
+                order_status = (entry_order.get("status") if isinstance(entry_order, dict)
+                                else getattr(getattr(entry_order, "state", None), "value",
+                                             getattr(entry_order, "state", None)))
+                order_reject_reason = (entry_order.get("reject_reason")
+                                       if isinstance(entry_order, dict) else
+                                       getattr(entry_order, "last_error", None))
+                rejected = (entry_order is None or str(order_status).lower() == "rejected")
+                minimum_rejected = bool(order_reject_reason and
+                                        "market minimum" in str(order_reject_reason).lower())
+                funnel("minimum_exchange_order", False if minimum_rejected else
+                       (None if rejected else True),
+                       str(order_reject_reason) if minimum_rejected else
+                       ("not_verified:exchange_rejection" if rejected else None),
+                       {"quantity": size, "price": setup.entry_price,
+                        "notional": size * setup.entry_price,
+                        "market_metadata_error": getattr(self.exchange,
+                                                          "_market_metadata_error", None)})
+                funnel("order_submitted", not rejected,
+                       str(order_reject_reason) if rejected else None,
+                       {"order_status": order_status,
+                        "order_id": (entry_order.get("id") if isinstance(entry_order, dict)
+                                     else getattr(entry_order, "id", None))})
                 if entry_order is None:
                     logger.error(f"[{symbol}] Entry order rejected: None")
                     finish_decision("skipped:entry_rejected")
@@ -999,6 +1160,11 @@ class UnifiedCryptoBot:
             )
             observed_entry_fee = _order_fee(entry_order)
             notional_value = fill_price * filled_amount
+            funnel("order_filled", filled_amount > 0,
+                   None if filled_amount > 0 else "zero_filled_quantity",
+                   {"filled_quantity": filled_amount, "requested_quantity": size,
+                    "fill_price": fill_price,
+                    "fill_ratio": (filled_amount / size if size > 0 else None)})
             journal_notional = observed_entry_fill * filled_amount
             trade_id = uuid.uuid4().hex
             decision["trade_id"] = trade_id

@@ -9,6 +9,8 @@ Includes:
 6. CryptoLaggardStrategy (BNF Sector Laggard Rotation)
 7. CombinedStrategy (Ensemble Voting Consensus)
 """
+import os
+
 import pandas as pd
 import numpy as np
 from typing import Optional, Dict, List
@@ -530,9 +532,12 @@ def get_strategy(config) -> BaseStrategy:
         # Paper research strategy. Imported lazily so no other run loads it.
         if config.mode != "paper":
             raise ValueError("trend_sr_prob is registered for paper mode only")
-        from core.trend_sr_live import TrendSrProbStrategy
-        return TrendSrProbStrategy(config, model_path=getattr(
-            config.strategy, "trend_sr_model_path", None))
+        from core.trend_sr_live import DEFAULT_MODEL_PATH, TrendSrProbStrategy
+        model_path = getattr(config.strategy, "trend_sr_model_path", None)
+        return (TrendSrProbStrategy(config, model_path=model_path)
+                if (model_path and os.path.normcase(os.path.normpath(model_path)) !=
+                    os.path.normcase(os.path.normpath(DEFAULT_MODEL_PATH))) else
+                TrendSrProbStrategy(config))
     if name in {"liquidity_sweep_reversal", "breakout_retest_continuation"}:
         from core.liquidity_engines import (
             BreakoutRetestContinuationStrategy, LiquiditySweepReversalStrategy,

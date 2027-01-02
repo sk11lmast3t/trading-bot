@@ -29,6 +29,35 @@ The paper-only `trend_sr_prob` decision path is:
 5. For a candidate order, `main.py` checks a recent top-of-book price and stop/target geometry. A quoted price is a reference check, not a guaranteed fill; displayed size, queue position, latency, impact, and partial execution can differ.
 6. The standard paper execution and risk paths handle sizing, order simulation, stops, targets, accounting, and portfolio checks. `trend_sr_sizing` is separately opt-in.
 
+### Explaining HOLD and zero-trade runs
+
+Each completed symbol evaluation appends a structured `signal_funnel_json` record
+to `logs/decisions.csv`. The stages show which checks passed, failed, or were not
+reached after an earlier rejection, including candle/HTF readiness, setup and
+trigger generation, model output, probability and expected-value gates, sizing,
+exchange minimums, liquidation, portfolio exposure, submission, and fill. A
+HOLD row's `signal_confidence` is not a model probability; use only a recorded
+`probability_calculated` event. The model output is a research estimate and is
+not called calibrated without independent chronological out-of-sample evidence.
+
+Print a read-only report with:
+
+```bash
+python -B scripts/signal_funnel_report.py --decisions logs/decisions.csv
+```
+
+Probability summaries omit evaluations where the strategy did not produce a
+candidate. Rejection rows retain symbol, direction, strategy, engine, setup ID,
+stage, and reason when those fields were observed. Stages marked
+`not_evaluated` are not additional rejections. See
+[`docs/paper-signal-funnel.md`](docs/paper-signal-funnel.md) for the stage names,
+interpretation, and limitations.
+
+To compare the existing daily trend filter with an offline-only countertrend
+variant, run `python -B scripts/research_trend_filter_validation.py --data
+data_kucoin`. It trains from SEARCH and reports frozen VALIDATION results;
+HOLDOUT is not used, and the live strategy does not accept the bypass option.
+
 Whale tracking and market-flow gating are not part of the trading runtime. The configured strategies use their own OHLCV-based rules and existing risk limits; they do not fetch CoinLobster, trades, wallet transfers, or whale observations.
 
 ## Risk and accounting
@@ -43,7 +72,7 @@ Whale tracking and market-flow gating are not part of the trading runtime. The c
 
 ## Hermes and local Evolve model
 
-The repository does not contain or verify a Hermes runtime, Hermes MCP server, or Hermes attachment to an external folder. Those external VPS components were reported by the user but were not inspected from this workspace. Evolve has an optional local Ollama proposal adapter in its existing research workflow; it requires explicit invocation and is separate from trading execution. A proposal model is not a probability calibration model.
+The repository does not contain or verify a Hermes runtime, Hermes MCP server, or Hermes attachment to an external folder. Those external VPS components were reported by the user but were not inspected from this workspace. Evolve has an optional local Ollama proposal adapter in its existing research workflow; it requires explicit invocation and is separate from trading execution. Proposal HTTP requests allow up to five minutes for slower local CPU inference; this does not change the separate Search/Validation evaluation timeout. A proposal model is not a probability calibration model.
 
 Paper trade closes create a content-hashed immutable SQLite snapshot and one idempotent local review job in the same database transaction. The optional Qwen worker reads a narrow snapshot whitelist, connects only to loopback Ollama, and has no exchange/order tools. Configure `PAPER_REVIEW_MODEL` and optionally `PAPER_REVIEW_BASE_URL`; run one queued review with `python -B -m core.trade_review_worker --once`, or run the separate worker with `python -B -m core.trade_review_worker`. Failed/ambiguous jobs remain visible in SQLite; delivery is not claimed exactly once at the model-call level. Read-only daily and weekly summaries are available with `python -B scripts/trade_review_report.py --period daily` and `python -B scripts/trade_review_report.py --period weekly`; `--database PATH` selects a specific SQLite file and `--json` emits machine-readable output. These summaries count saved reports and repeated wording as hypotheses; they do not establish causes or profitability and do not call a model. The worker and reports are not started by the trading process, and Hermes/MCP integration is not implemented by them.
 
