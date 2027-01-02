@@ -95,8 +95,7 @@ def load_model(path: str) -> LogisticModel:
     if recorded_digest is not None and recorded_digest != _model_digest(data):
         raise ValueError("model artifact hash does not match its contents")
     artifact_features = list(data.get("features", []))
-    legacy_features = [*FEATURES[:-1], "whale"]
-    if artifact_features not in (list(FEATURES), legacy_features):
+    if artifact_features != list(FEATURES):
         raise ValueError("model file features do not match core.trend_sr_prob.FEATURES")
     model = LogisticModel()
     model.base_rate = float(data["base_rate"])
