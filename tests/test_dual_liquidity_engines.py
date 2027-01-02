@@ -12,6 +12,7 @@ from core.liquidity_engines import (
 from core.indicators import Indicators
 from core.strategies import Signal, get_strategy
 from core.strategy_engine import STRATEGIES, is_timeframe_compatible
+from core.dual_probability import ENGINE_FEATURES
 
 
 def _frame(index, close, *, open_=None, high=None, low=None, volume=None):
@@ -189,13 +190,18 @@ def test_sweep_reversal_engine_has_mirrored_long_and_short_rules(monkeypatch, si
     monkeypatch.setattr(Indicators, "atr", staticmethod(
         lambda high, low, close, n: pd.Series(2.0, index=close.index)))
     strategy = LiquiditySweepReversalStrategy(BotConfig())
-    setup = strategy._analyze_context(_context(side, engine="sweep"))
+    context = _context(side, engine="sweep")
+    setup = strategy._analyze_context(context)
     assert setup.signal == (Signal.LONG if side > 0 else Signal.SHORT)
     assert setup.strategy_name == "liquidity_sweep_reversal"
     assert setup.confidence == 0.50  # fixed ranking score, never a calibrated probability
     assert setup.metadata["engine"] == "liquidity_sweep_reversal"
     assert setup.metadata["setup_zone_kind"]
     assert setup.metadata["target_zone_id"]
+    assert set(setup.metadata["forecast_features"]) == (
+        set(ENGINE_FEATURES["liquidity_sweep_reversal"]) - {"estimated_cost_bps"})
+    assert setup.metadata["forecast_feature_time"] == context.five.index[-1].isoformat()
+    assert np.isfinite(list(setup.metadata["forecast_features"].values())).all()
     if side > 0:
         assert setup.stop_loss < setup.entry_price < setup.take_profit
     else:
@@ -207,12 +213,17 @@ def test_breakout_retest_engine_has_mirrored_long_and_short_rules(monkeypatch, s
     monkeypatch.setattr(Indicators, "atr", staticmethod(
         lambda high, low, close, n: pd.Series(2.0, index=close.index)))
     strategy = BreakoutRetestContinuationStrategy(BotConfig())
-    setup = strategy._analyze_context(_context(side, engine="breakout"))
+    context = _context(side, engine="breakout")
+    setup = strategy._analyze_context(context)
     assert setup.signal == (Signal.LONG if side > 0 else Signal.SHORT)
     assert setup.strategy_name == "breakout_retest_continuation"
     assert setup.confidence == 0.50
     assert setup.metadata["engine"] == "breakout_retest_continuation"
     assert setup.metadata["setup_zone_id"]
+    assert set(setup.metadata["forecast_features"]) == (
+        set(ENGINE_FEATURES["breakout_retest_continuation"]) - {"estimated_cost_bps"})
+    assert setup.metadata["forecast_feature_time"] == context.five.index[-1].isoformat()
+    assert np.isfinite(list(setup.metadata["forecast_features"].values())).all()
     if side > 0:
         assert setup.stop_loss < setup.entry_price < setup.take_profit
     else:

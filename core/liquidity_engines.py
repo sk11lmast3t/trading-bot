@@ -360,7 +360,8 @@ class _DualLiquidityStrategy(BaseStrategy):
 
     def _target_and_setup(self, context: MarketContext, *, side: int,
                           entry: float, stop: float, setup_zone: LiquidityZone,
-                          reason_prefix: str = "") -> TradeSetup:
+                          reason_prefix: str = "",
+                          forecast_features: dict | None = None) -> TradeSetup:
         opposing_side = "resistance" if side > 0 else "support"
         candidates = [zone for zone in self._fresh_zones(context, opposing_side)
                       if (zone.lower > entry if side > 0 else zone.upper < entry)]
@@ -377,6 +378,17 @@ class _DualLiquidityStrategy(BaseStrategy):
         if reward / risk < self.MIN_GROSS_RR:
             return self._hold(f"{reason_prefix}insufficient_structural_reward_risk")
         signal = Signal.LONG if side > 0 else Signal.SHORT
+        base_features = dict(forecast_features or {})
+        atr_price = float(base_features.pop("atr_price", float("nan")))
+        if not math.isfinite(atr_price) or atr_price <= 0:
+            return self._hold(f"{reason_prefix}invalid_forecast_atr")
+        base_features.update({
+            "trend_alignment": 1.0,
+            "zone_importance": float(setup_zone.importance),
+            "atr_pct": atr_price / entry,
+            "target_distance_atr": reward / atr_price,
+            "stop_distance_atr": risk / atr_price,
+        })
         return TradeSetup(
             signal, entry, stop, target, 0.50, self.name,
             metadata={"engine": self.name, "symbol": context.symbol,
@@ -386,7 +398,9 @@ class _DualLiquidityStrategy(BaseStrategy):
                       "target_zone_id": target_zone.zone_id,
                       "target_zone_kind": target_zone.kind,
                       "trend_4h": context.trend,
-                      "gross_reward_risk": reward / risk},
+                      "gross_reward_risk": reward / risk,
+                      "forecast_feature_time": context.five.index[-1].isoformat(),
+                      "forecast_features": base_features},
         )
 
 
@@ -449,9 +463,20 @@ class LiquiditySweepReversalStrategy(_DualLiquidityStrategy):
         stop_distance_atr = abs(entry - stop) / atr15
         if not self.MIN_STOP_ATR <= stop_distance_atr <= self.MAX_STOP_ATR:
             return self._hold("sweep_stop_distance_outside_atr_band")
+        prior_volume = five["volume"].iloc[-21:-1].to_numpy(dtype=float)
+        volume_mean = float(np.mean(prior_volume)) if len(prior_volume) == 20 else float("nan")
+        relative_volume = (float(five["volume"].iloc[-1]) / volume_mean
+                           if math.isfinite(volume_mean) and volume_mean > 0 else float("nan"))
         return self._target_and_setup(context, side=side, entry=entry, stop=stop,
                                       setup_zone=zone,
-                                      reason_prefix="sweep_")
+                                      reason_prefix="sweep_",
+                                      forecast_features={
+                                          "atr_price": atr15,
+                                          "sweep_depth_atr": depth / atr15,
+                                          "structure_shift_atr": (abs(close - zone.lower) if side > 0
+                                                                  else abs(close - zone.upper)) / atr15,
+                                          "relative_volume": relative_volume,
+                                      })
 
 
 class BreakoutRetestContinuationStrategy(_DualLiquidityStrategy):
@@ -542,6 +567,26 @@ class BreakoutRetestContinuationStrategy(_DualLiquidityStrategy):
         stop_distance_atr = abs(entry - stop) / atr15
         if not self.MIN_STOP_ATR <= stop_distance_atr <= self.MAX_STOP_ATR:
             return self._hold("retest_stop_distance_outside_atr_band")
+        breakout = fifteen.iloc[breakout_index]
+        breakout_range = float(breakout["high"] - breakout["low"])
+        prior_volume = fifteen["volume"].iloc[breakout_index - 20:breakout_index].to_numpy(dtype=float)
+        median_volume = float(np.median(prior_volume)) if len(prior_volume) == 20 else float("nan")
+        relative_volume = (float(breakout["volume"]) / median_volume
+                           if math.isfinite(median_volume) and median_volume > 0 else float("nan"))
+        boundary = zone.upper if side > 0 else zone.lower
+        if breakout_range <= 0:
+            return self._hold("invalid_breakout_range")
+        retest_depth_atr = (max(0.0, zone.upper - float(last15["low"])) if side > 0 else
+                            max(0.0, float(last15["high"]) - zone.lower)) / atr15
         return self._target_and_setup(context, side=side, entry=entry, stop=stop,
                                       setup_zone=zone,
-                                      reason_prefix="breakout_")
+                                      reason_prefix="breakout_",
+                                      forecast_features={
+                                          "atr_price": atr15,
+                                          "breakout_body_fraction": abs(float(breakout["close"] - breakout["open"])) / breakout_range,
+                                          "breakout_distance_atr": abs(float(breakout["close"]) - boundary) / atr15,
+                                          "relative_volume": relative_volume,
+                                          "retest_depth_atr": retest_depth_atr,
+                                          "time_to_retest_bars": float(len(fifteen) - 1 - breakout_index),
+                                          "structure_shift_atr": abs(last_close - boundary) / atr15,
+                                      })
