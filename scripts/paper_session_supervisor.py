@@ -25,6 +25,11 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REVIEW_MODEL = "qwen3.5:2b-hermes-64k"
 
+# Running this file by path sets sys.path[0] to scripts/, not the repository
+# root. Keep supervisor imports stable even when its caller's cwd differs.
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 
 def _bot_args(session_id: str, trailing: list[str]) -> list[str]:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session_id):

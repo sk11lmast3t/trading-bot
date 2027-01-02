@@ -3,10 +3,22 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 from scripts import paper_session_supervisor as supervisor
+
+
+def test_supervisor_script_can_import_project_modules_from_other_cwd(tmp_path):
+    script = Path(supervisor.__file__).resolve()
+    code = ("import runpy; runpy.run_path(" + repr(str(script)) + "); "
+            "from core.trend_sr_live import load_model; print('IMPORT_OK')")
+    result = subprocess.run([sys.executable, "-B", "-c", code], cwd=tmp_path,
+                            text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "IMPORT_OK" in result.stdout
 
 
 def test_bot_args_force_paper_and_unique_fresh_session():
