@@ -86,8 +86,6 @@ The registry lives in core/strategy_engine.py; rule implementations are mainly i
 | **liquidity_sweep_reversal** | Paper-only research rule: 4h directional regime, confirmed 1h zone, 15m sweep/reclaim and structure shift, then 5m reversal confirmation. Targets an opposing estimated zone and requires at least 1.5 gross R:R. | Price sweeps below confirmed support, closes back above, then 5m confirms upward reversal in an up regime: possible LONG. A wick alone is insufficient. |
 | **breakout_retest_continuation** | Paper-only research rule: 4h regime, confirmed 1h zone, accepted 15m breakout with body/volume filters, successful retest, then 5m continuation. Targets an opposing estimated zone; at least 1.5 gross R:R. | Stronger-volume 15m close above resistance, contained retest and 5m reclaim: possible LONG. Failed retest returns HOLD. |
 
-**Whale tracking is not active.** Whale, wallet and CoinLobster connections were removed from the trading path. The liquidity rules infer zones from OHLCV; they do not observe large exchange trades or blockchain wallets.
-
 ### Probability, size and leverage are different
 
 - **Rule score:** ranks a setup. It is not a measured chance of winning.
@@ -194,7 +192,7 @@ Check the frozen dataset and output location before running. An empty smoke wind
 └── day-trader-tests/               separate test tree
 ~~~
 
-The day_trading tree is not the crypto runtime. Whale/CoinLobster adapters are not active in the crypto trading path.
+The day_trading tree is not the crypto runtime.
 
 ## Setup and safe commands
 
@@ -240,7 +238,7 @@ Report separate test-tree collection/errors separately; never call a partial run
 - No profitability or calibrated win-rate guarantee.
 - Dual-engine history is OHLCV simulation, not exchange-observed outcomes.
 - The one-week BTC validation smoke had zero candidate rows; full dataset production and population audits remain.
-- Estimated zones are not actual order-book liquidity, whale trades or on-chain transfers.
+- Estimated zones come from OHLCV and are not verified exchange liquidity.
 - Liquidation estimates do not reproduce every venue maintenance tier, mark-price rule, contract rounding, liquidation fee or funding time.
 - Paper/backtest cannot prove intrabar order, queue position, fills or market impact.
 - Probability-driven leverage is not enabled for MTF 30m/15m/5m.
@@ -248,4 +246,3 @@ Report separate test-tree collection/errors separately; never call a partial run
 - Local review notes are hypotheses, not training labels or proven causal explanations.
 - Receiver-side feedback deduplication and exactly-once model-call delivery are not guaranteed.
 - External Hermes runtime/MCP integration is not present or verified.
-- No CoinLobster or whale-tracking data source is active in the trading path.

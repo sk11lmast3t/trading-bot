@@ -244,6 +244,8 @@ def _write_evolve_idea(database: Path, target: Path) -> Path | None:
 
 def _run_evolve(model: str, base_url: str, data_dir: Path,
                 idea_file: Path | None = None) -> int:
+    from evolve.report import DEFAULT_TOKEN_BUDGET
+
     if not data_dir.is_dir():
         print(f"Evolve skipped: research data directory is missing: {data_dir}", flush=True)
         return 2
@@ -251,7 +253,7 @@ def _run_evolve(model: str, base_url: str, data_dir: Path,
     env.update({"LLM_API_STYLE": "ollama-native", "LLM_BASE_URL": base_url,
                 "LLM_MODEL": model})
     command = [sys.executable, "-B", "-m", "evolve", "cycle", "--max-candidates", "1",
-               "--token-budget", "3000", "--data", str(data_dir)]
+               "--token-budget", str(DEFAULT_TOKEN_BUDGET), "--data", str(data_dir)]
     if idea_file is not None:
         command.extend(("--idea-file", str(idea_file)))
     print("Starting one offline Evolve research cycle after paper session exit.", flush=True)

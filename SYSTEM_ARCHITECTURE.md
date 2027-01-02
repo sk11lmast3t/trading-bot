@@ -14,10 +14,6 @@ the current-status list here. This list describes the current working changes.
 - Paper execution checks an order-book reference against the planned stop
   and target before sizing. A quote does not guarantee a fill or depth for
   the full order.
-- Whale tracking, wallet hunting, radar adapters, and market-flow providers
-  have been removed. No strategy or replay command accepts external whale data.
-  Historical report files and the saved probability-model schema are preserved;
-  the old model's final feature slot is now hard-coded to zero for compatibility.
 - Models require fitted, finite coefficients and compatible feature metadata.
   Target-first probability and conditional non-target return are used for EV.
   Calibration and profitability still require fresh out-of-sample evidence.
@@ -101,7 +97,7 @@ On paper trade close, `main.py` records the trade outcome and its immutable revi
 | Evolution | `evolve/__main__.py`, `propose.py`, `evaluate.py`, `gates.py`, `splits.py`, `costs.py`, `report.py`, `ledger.py`, `ledger.jsonl` (append-only) | Candidate proposal, network-disabled subprocess evaluation with source restrictions and identity checks, validation gates, calendar splits, reports; no OS sandbox |
 | Candidates | `strategies/candidates/gen_*.py`, `evolve_*.py` | Experimental strategy products; none promoted |
 | Scripts | `scripts/*.py` | Data download, baseline/paper/journal/parity reporting, trend-S-R research/training/replay, coverage/hold-funnel and structured signal-funnel reports |
-| Other packages | `degen/` (observation collector/store/report), `scratchpad/`, tests in `tests/` | Independent observation-only tooling and tests |
+| Other packages | `scratchpad/`, tests in `tests/` | Local experiments and tests |
 | Data | `data_kucoin/` (9 symbols), `data_smoke/` (2 symbols), `reports/`, `reports_smoke/` | Tracked sample CSVs and historical report snapshots |
 | Audit modules | `core/htf_context.py`, `data_coverage.py`, `replay_accounting.py`, `hold_diagnostics.py`, `signal_funnel.py`, `feedback_outbox.py`; `scripts/coverage_report.py`, `hold_funnel_report.py`, `signal_funnel_report.py`, `replay_paper_exits.py` | HTF and runtime signal-stage telemetry plus offline read-only reports |
 
@@ -287,7 +283,6 @@ or automatic deployment/model replacement was attempted.
 | `core/gru_predictor.py`, `core/ml_optimizer.py`, `models/*` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Optional GRU filter default disabled; assets tracked locally |
 | `core/websocket_feed.py` | **EXPERIMENTAL** | README notes unfinished duplicate definitions/no connect-disconnect; not integrated |
 | `run_backtest.py`, `app_dashboard.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Standalone script/dashboard; not part of trading loop |
-| `degen/` | **EXPERIMENTAL** (observation-only) | No network source, no order/wallet code |
 | `core/htf_context.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Strict completed 1H/4H/1D bridge from 5m bars; offline tests pass; not called by live loop |
 | `core/data_coverage.py`, `scripts/coverage_report.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Offline coverage/thin-symbol report; generated `reports/coverage_2026-12-25.*` |
 | `core/replay_accounting.py`, realistic flags in `scripts/replay_paper_exits.py` | **IMPLEMENTED BUT NOT LIVE-INTEGRATED** | Opt-in liquidation/funding/MTM equity/margin; legacy options remain opt-in; reference-price stop accounting corrected |
@@ -312,7 +307,6 @@ or automatic deployment/model replacement was attempted.
   resamples completed 5m bars into completed 1H/4H/1D candles with strict UTC
   alignment and rejects stale/incomplete context (`HTFContextError`). Offline
   only, not wired into decisions.
-- **Whale tracking:** removed from code, configuration, strategy selection, and replay.
 - **Replay accounting:** closed-bar engine plus optional mark-to-market equity,
   isolated-margin liquidation (gap-through fills at bar open; liquidation level
   within bar), signed/conservative funding, and fee/slippage costs; legacy
