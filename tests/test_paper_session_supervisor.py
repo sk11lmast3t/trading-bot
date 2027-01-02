@@ -138,6 +138,7 @@ def test_evolve_launch_is_local_offline_cycle_only(monkeypatch, tmp_path):
     command, options = calls[0]
     assert command[2:5] == ["-m", "evolve", "cycle"]
     assert "promote" not in command
+    assert command[command.index("--token-budget") + 1] == "12000"
     assert options["env"]["LLM_API_STYLE"] == "ollama-native"
     assert options["env"]["LLM_BASE_URL"] == "http://127.0.0.1:11434"
     assert options["env"]["LLM_MODEL"] == "qwen-local"
