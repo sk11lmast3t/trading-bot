@@ -39,6 +39,27 @@ def _stats(returns):
             f"win={100 * (r > 0).mean():.1f}% t={t:+.2f}")
 
 
+def _wilson_interval(successes, trials, z=1.959963984540054):
+    """95% Wilson interval for an observed binary event rate.
+
+    This quantifies finite-sample uncertainty in a reliability bucket. It is
+    descriptive only: it does not turn an uncalibrated forecast into a
+    calibrated probability or account for dependence between trades.
+    """
+    if (isinstance(successes, bool) or isinstance(trials, bool) or
+            not isinstance(successes, (int, np.integer)) or
+            not isinstance(trials, (int, np.integer)) or
+            trials <= 0 or successes < 0 or successes > trials or
+            not math.isfinite(float(z)) or z <= 0):
+        raise ValueError("Wilson interval requires 0 <= successes <= positive trials and z > 0")
+    rate = successes / trials
+    z2 = z * z
+    denom = 1.0 + z2 / trials
+    center = (rate + z2 / (2.0 * trials)) / denom
+    radius = z * math.sqrt(rate * (1.0 - rate) / trials + z2 / (4.0 * trials * trials)) / denom
+    return max(0.0, center - radius), min(1.0, center + radius)
+
+
 def _portfolio_block(name, result, start_equity, params):
     trades = result["trades"]
     lines = [f"  [{name}]"]
@@ -169,7 +190,13 @@ def main(argv=None):
         for lo, hi in zip(qs[:-1], qs[1:]):
             idx = (p >= lo) & (p <= hi)
             if idx.sum():
-                w(f"  p in [{lo:.2f},{hi:.2f}] n={idx.sum():3d} mean p={p[idx].mean():.3f} hit rate={yv[idx].mean():.3f}")
+                n = int(idx.sum())
+                hits = int(yv[idx].sum())
+                low, high = _wilson_interval(hits, n)
+                w(f"  p in [{lo:.2f},{hi:.2f}] n={n:3d} mean p={p[idx].mean():.3f} "
+                  f"target-first={hits}/{n} ({hits / n:.3f}; 95% Wilson [{low:.3f}, {high:.3f}])")
+        w("  Wilson intervals describe binomial sampling uncertainty only; serially related trades "
+          "can make them too narrow.")
         w("")
         w("PORTFOLIO SIMULATION ($100, 1x, caps: risk<=1%/trade, 40% notional/position, 50% total, "
           "3 open, 3% daily-loss and 10% drawdown breakers)")
