@@ -64,6 +64,7 @@ def _search_months(data_dir=None):
 
 
 BASELINE_REPORT = "baseline_kucoin_real.md"
+DEFAULT_LLM_REQUEST_TIMEOUT_SECONDS = 300
 
 
 def _baseline_search_tables(months, report_name=None):
@@ -252,7 +253,8 @@ def estimate_tokens(text):
     return max(1, (len(text) + 3) // 4)
 
 
-def _http_complete(config, prompt, max_tokens, timeout=90):
+def _http_complete(config, prompt, max_tokens,
+                   timeout=DEFAULT_LLM_REQUEST_TIMEOUT_SECONDS):
     api_style = config.get("api_style", "openai")
     if api_style == "ollama-native":
         url = config["base_url"]

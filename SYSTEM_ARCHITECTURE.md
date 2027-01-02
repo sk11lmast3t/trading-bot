@@ -69,7 +69,7 @@ The current implementation does not yet persist zone lifecycle across restarts o
 
 On paper trade close, `main.py` records the trade outcome and its immutable review snapshot through `core/state.py` in one SQLite transaction. Stable `trade_id` values prevent duplicate trade/snapshot/job rows. Snapshot rows have database triggers that reject updates and deletes, and a checksum is verified on read. The separate `core.trade_review_worker` claims durable jobs with a bounded attempt count and lease, sends only an allowlisted snapshot to a local loopback Ollama endpoint, validates a narrow JSON response, and stores an idempotent report. It does not receive exchange API headers or expose order tools. A crashed/expired job can be reclaimed; a final ambiguous failure stays visible as `analysis_unknown`. This gives a recoverable local review record, not exactly one model invocation. `scripts/trade_review_report.py` provides read-only daily/weekly UTC summaries of saved jobs, outcomes, and repeated model wording; it does not infer causes, establish profitability, or call a model. No Hermes MCP server or memory aggregation is wired.
 
-`scripts/paper_session_supervisor.py` can start the trade-review worker automatically for one fresh paper session, pointing it at that session's own SQLite database. It verifies that the configured model is installed on loopback Ollama before the bot starts, trains a per-session `trend_sr_prob` artifact from SEARCH only, starts the worker when the session database appears, retries an exited worker, and gives queued jobs a bounded drain interval at shutdown. After the bot exits, it can pass a bounded summary of recorded session outcomes and completed review hypotheses to one Evolve cycle as an untrusted research idea. The training artifact does not read validation or holdout, and its probabilities are not independently validated win frequencies. Session notes are not model labels, calibration evidence, or validation evidence. Evolve may create an append-only ledger entry and candidate source for offline review; it cannot auto-promote a candidate or edit the running strategy. These components are optional and paper-only. The local Qwen model name containing “hermes” is a model identifier; it does not establish integration with an external Hermes agent or runtime.
+`scripts/paper_session_supervisor.py` can start the trade-review worker automatically for one fresh paper session, pointing it at that session's own SQLite database. It verifies that the configured model is installed on loopback Ollama before the bot starts, trains a per-session `trend_sr_prob` artifact from SEARCH only, starts the worker when the session database appears, retries an exited worker, and gives queued jobs a bounded drain interval at shutdown. After the bot exits, it can pass a bounded summary of recorded session outcomes and completed review hypotheses to one Evolve cycle as an untrusted research idea. The training artifact does not read validation or holdout, and its probabilities are not independently validated win frequencies. Session notes are not model labels, calibration evidence, or validation evidence. Evolve may create an append-only ledger entry and candidate source for offline review; it cannot auto-promote a candidate or edit the running strategy. Evolve proposal HTTP calls allow up to five minutes for slower local CPU inference; Search/Validation evaluation timeout remains separate. These components are optional and paper-only. The local Qwen model name containing “hermes” is a model identifier; it does not establish integration with an external Hermes agent or runtime.
 
 ## 1. Scope, method, and trust boundaries
 
@@ -93,15 +93,15 @@ On paper trade close, `main.py` records the trade outcome and its immutable revi
 |---|---|---|
 | Entry points | `main.py`, `run_backtest.py`, `app_dashboard.py` | Paper/live bot CLI, fixed backtest script, Streamlit dashboard |
 | Config | `config/settings.py`, `config/measured_costs.json` | Dataclass defaults (paper mode), observed cost assumptions |
-| Core runtime | `core/exchange.py`, `risk_manager.py`, `fills.py`, `state.py`, `indicators.py`, `strategies.py`, `strategy_engine.py`, `backtester.py`, `candle_cache.py`, `walk_forward.py`, `adaptive_leverage.py` | Exchange simulation/connector, risk, fills, SQLite/state persistence, indicators, strategies and deterministic multi-strategy/timeframe arbitration, backtesting, leverage planning |
+| Core runtime | `core/exchange.py`, `risk_manager.py`, `fills.py`, `state.py`, `indicators.py`, `strategies.py`, `strategy_engine.py`, `backtester.py`, `candle_cache.py`, `walk_forward.py`, `adaptive_leverage.py`, `signal_funnel.py` | Exchange simulation/connector, risk, fills, SQLite/state persistence, indicators, strategies and deterministic multi-strategy/timeframe arbitration, backtesting, leverage planning, structured per-stage paper decision records |
 | Trend/S-R research | `core/trend_sr_prob.py`, `trend_sr_live.py`, `trend_sr_sizing.py`, `trend_sr_early_exit.py` | Isolated probability-model research, paper wrapper, and opt-in sizing/early exit; legacy model dimension remains neutral |
 | ML | `core/gru_predictor.py`, `core/ml_optimizer.py`, `models/` | Optional TensorFlow GRU filter (default off) and ML utilities; GRU assets present |
 | Evolution | `evolve/__main__.py`, `propose.py`, `evaluate.py`, `gates.py`, `splits.py`, `costs.py`, `report.py`, `ledger.py`, `ledger.jsonl` (append-only) | Candidate proposal, network-disabled subprocess evaluation with source restrictions and identity checks, validation gates, calendar splits, reports; no OS sandbox |
 | Candidates | `strategies/candidates/gen_*.py`, `evolve_*.py` | Experimental strategy products; none promoted |
-| Scripts | `scripts/*.py` | Data download, baseline/paper/journal/parity reporting, trend-S-R research/training/replay, new coverage/hold-funnel diagnostics |
+| Scripts | `scripts/*.py` | Data download, baseline/paper/journal/parity reporting, trend-S-R research/training/replay, coverage/hold-funnel and structured signal-funnel reports |
 | Other packages | `degen/` (observation collector/store/report), `scratchpad/`, tests in `tests/` | Independent observation-only tooling and tests |
 | Data | `data_kucoin/` (9 symbols), `data_smoke/` (2 symbols), `reports/`, `reports_smoke/` | Tracked sample CSVs and historical report snapshots |
-| New audit modules | `core/htf_context.py`, `data_coverage.py`, `replay_accounting.py`, `hold_diagnostics.py`, `feedback_outbox.py`; `scripts/coverage_report.py`, `hold_funnel_report.py`, `replay_paper_exits.py` | Offline diagnostics/enhancements (not wired into live loop) |
+| Audit modules | `core/htf_context.py`, `data_coverage.py`, `replay_accounting.py`, `hold_diagnostics.py`, `signal_funnel.py`, `feedback_outbox.py`; `scripts/coverage_report.py`, `hold_funnel_report.py`, `signal_funnel_report.py`, `replay_paper_exits.py` | HTF and runtime signal-stage telemetry plus offline read-only reports |
 
 Note: `catalogs/`, `runs/`, `shelves/`, and `archive/` described in some
 workspace notes are not tracked at this HEAD; local `logs/` and
@@ -125,6 +125,7 @@ main.UnifiedCryptoBot.run()  (5s polling loop, per-cycle exits first)
               │     └─ deterministic strategy/timeframe arbitration, cost/reward filter,
               │        timeframe compatibility/volume checks
               ├─ decision record built (DECISION_FIELDS in main.py)
+              │     └─ signal_funnel_json records stage result, IDs, values, and reason
               ├─ HOLD / skip branches write status:
               │     skipped:hold, skipped:cost:..., skipped:risk:...,
               │     skipped:long_only, skipped:gru_filter:..., skipped:position_open,
@@ -137,11 +138,15 @@ main.UnifiedCryptoBot.run()  (5s polling loop, per-cycle exits first)
               └─ exchange order submission (paper or live) + decision log append
 ```
 
-Decision journal (`logs/decisions.csv`, server path reported) has 69 columns in
-`DECISION_FIELDS` (`main.py`), including identifiers/timing, signal/status,
+Decision journal (`logs/decisions.csv`) uses the `DECISION_FIELDS` schema in
+`main.py`, including identifiers/timing, signal/status,
 fill/fee/slippage/exit fields, observation fields (`atr_1h_pct`,
 `ema20_1h_slope_sign`, `trend_30m`, `rsi_5m`, ...), cost/reward fields, risk
-fields, and `strategy_skip_reasons` (JSON dict of `strategy@timeframe -> reason`).
+fields, `strategy_skip_reasons` (JSON dict of `strategy@timeframe -> reason`),
+and `signal_funnel_json` (ordered structured gate events). Probability
+summaries use only explicit model-output events; HOLD confidence is not treated
+as a probability. Downstream gates are recorded as not evaluated when an
+upstream stage rejects the opportunity.
 
 ### Mode and safety defaults (`config/settings.py`, inspected)
 
@@ -314,6 +319,17 @@ or automatic deployment/model replacement was attempted.
   status strings to funnel categories (skip/cost/risk/sizing/execution/etc.),
   breaks down `strategy_skip_reasons` on HOLD and all rows, reports malformed
   JSON/missing fields explicitly, and never writes the log.
+- **Signal-stage diagnostics:** `main.py` records ordered JSON events per
+  evaluation. `scripts/signal_funnel_report.py` summarizes stage pass/fail/not
+  evaluated counts, probability distributions by symbol/engine/side, and
+  rejections by symbol/direction/strategy/engine/setup/stage/reason.
+  A model probability is not considered calibrated without independent
+  chronological out-of-sample evidence. The report does not infer a model
+  output from `signal_confidence` on HOLD rows. Trend/S-R events separately
+  record directional trend-filter rejections, zone clustering/validity, sweep
+  reclaim, breakout confirmation, stop geometry, opposing-zone clearance, and
+  the immediate-only setup expiry policy. The offline countertrend experiment
+  cannot be requested by the live decision path.
 - **Unresolved/unverified:** server production runtime behavior, Hermes wiring,
   feedback delivery state, live model, server thin-coin data, and production
   deployment state remain unverified. No automatic deployment/model replacement

@@ -94,10 +94,52 @@ def test_live_setup_consumes_validated_context_without_future_simulation(data, m
 
 def test_not_hour_boundary_and_short_history_hold(data):
     df, _ = data
-    got, why = latest_setup_sample(df.iloc[:MIN_5M_BARS + 3], Params(), Costs())
+    diagnostics = {"events": []}
+    got, why = latest_setup_sample(df.iloc[:MIN_5M_BARS + 3], Params(), Costs(),
+                                   diagnostics=diagnostics, symbol="BTC/USDT")
     assert got is None and why == "not_hour_boundary"
+    stages = {event["stage"]: event for event in diagnostics["events"]}
+    assert stages["sufficient_candle_history"]["passed"] is True
+    assert stages["hourly_evaluation_boundary"]["passed"] is False
+    assert stages["hourly_evaluation_boundary"]["reason"] == "not_hour_boundary"
+    assert stages["probability_calculated"]["passed"] is None
     got, why = latest_setup_sample(df.iloc[:500], Params(), Costs())
     assert got is None and why == "not_enough_bars"
+
+
+def test_candidate_diagnostics_include_setup_and_generation_counts(data):
+    df, samples = data
+    target = next(s["decision_time"] for s in samples
+                  if (df.index < s["decision_time"]).sum() >= MIN_5M_BARS)
+    diagnostics = {"events": []}
+    sample, reason = latest_setup_sample(
+        df[df.index < target], Params(), Costs(), asof=target,
+        diagnostics=diagnostics, symbol="BTC/USDT")
+    assert reason == "setup" and sample is not None
+    assert diagnostics["candidate"]["direction"] in {"LONG", "SHORT"}
+    counts = diagnostics["generation"]["generation_counts"]
+    assert counts["regime_identified"] >= 1
+    assert counts["zone_detected"] >= 1
+    assert counts["trigger_confirmed"] >= 1
+    assert counts["candidate_setup"] == 1
+    assert counts["trend_blocked_side"] == (
+        counts["trend_blocked_long"] + counts["trend_blocked_short"])
+    assert counts["trend_blocked_side"] < counts["reaction"]
+    stages = {event["stage"]: event for event in diagnostics["events"]}
+    stage_order = [event["stage"] for event in diagnostics["events"]]
+    assert stages["candidate_setup_detected"]["passed"] is True
+    assert stages["entry_confirmation"]["passed"] is True
+    assert stages["minimum_reward_risk"]["passed"] is True
+    assert stages["setup_expiry"]["passed"] is True
+    assert stages["setup_expiry"]["values"]["policy"] == "not_queued"
+    assert stage_order.index("zone_validity") < stage_order.index("trend_filter")
+    assert stage_order.index("trend_filter") < stage_order.index("liquidity_zone_detected")
+
+
+def test_countertrend_bypass_is_research_only(data):
+    df, _ = data
+    with pytest.raises(ValueError, match="unavailable to live decisions"):
+        generate_samples(df, "BTC/USDT", live_decision=True, allow_countertrend=True)
 
 
 def test_gate_follows_portfolio_rules():
@@ -175,3 +217,11 @@ def test_strategy_emits_setup_matching_the_backtest(data, tmp_path):
     assert out.signal == (Signal.LONG if ref["side"] == 1 else Signal.SHORT)
     assert out.stop_loss == pytest.approx(ref["stop"]) and out.take_profit == pytest.approx(ref["target"])
     assert out.strategy_name == "trend_sr_prob"
+    diag = strat.last_diagnostic
+    assert diag["probability_calibration"] == "not_independently_oos_validated"
+    assert 0 <= diag["probability"] <= 1
+    assert diag["expected_value_r"] > 0
+    stages = {event["stage"]: event for event in diag["events"]}
+    assert stages["probability_calculated"]["passed"] is True
+    assert stages["probability_threshold"]["passed"] is True
+    assert stages["expected_value_calculation"]["passed"] is True

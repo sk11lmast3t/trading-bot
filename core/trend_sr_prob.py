@@ -380,14 +380,20 @@ def _features(side, z: Zone, i, o_i, h_i, l_i, c_i, vol_ratio, atr, regime1, reg
 
 def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
                      costs: Costs = Costs(), start=None, end=None, warmup_bars: int = 400,
-                     htf_context=None, live_decision: bool = False):
+                     htf_context=None, live_decision: bool = False,
+                     diagnostics: dict | None = None,
+                     allow_countertrend: bool = False):
     """Setups with simulated outcomes. Only 1h bars whose decision time lies in
     [start, end) are returned (earlier bars warm the indicators up).
 
     ``htf_context`` supplies validated completed 1h/4h/1d frames for the paper
     decision path. ``live_decision`` returns only the current setup features and
     levels; it never fabricates a next candle or simulates future outcomes.
+    ``allow_countertrend`` is a research-only comparison switch, refused on
+    the live-decision path. The default preserves the existing daily filter.
     """
+    if live_decision and allow_countertrend:
+        raise ValueError("countertrend bypass is unavailable to live decisions")
     if not isinstance(df5.index, pd.DatetimeIndex):
         raise ValueError("5m candles require a datetime index")
     df5 = df5.copy()
@@ -425,9 +431,28 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
     volume5 = df5["volume"].rolling(20).mean().shift(1).to_numpy()
     vol_mean = pd.Series(v).rolling(20).mean().shift(1).to_numpy()
 
-    counts = {"bars": 0, "reaction": 0, "no_zone": 0, "stop_too_tight": 0,
+    counts = {"bars": 0, "invalid_indicator": 0, "bad_range": 0,
+              "missing_completed_5m_event": 0, "insufficient_daily_context": 0,
+              "no_reaction_candle": 0, "trend_blocked_side": 0,
+              "trend_blocked_long": 0, "trend_blocked_short": 0,
+              "trend_filter_evaluated": 0, "trend_filter_passed": 0,
+              "trend_countertrend_reaction": 0,
+              "reaction_long": 0, "reaction_short": 0,
+              "daily_macro_up": 0, "daily_macro_down": 0, "daily_macro_flat": 0,
+              "regime1_up": 0, "regime1_down": 0, "regime1_range": 0,
+              "regime4_up": 0, "regime4_down": 0, "regime4_range": 0,
+              "regime_identified": 0, "reaction": 0,
+              "liquidity_clusters": 0, "clusters_below_touch_threshold": 0,
+              "zone_valid": 0, "zone_valid_bars": 0,
+              "zone_detected": 0, "zone_candidate": 0, "trigger_confirmed": 0,
+              "sweep_reclaim_confirmed": 0, "breakout_confirmed": 0,
+              "sweep_setup": 0, "breakout_setup": 0,
+              "trigger_missing": 0, "stop_valid": 0, "no_zone": 0,
+              "no_clustered_zone": 0, "zone_not_retested": 0, "stop_too_tight": 0,
+              "stop_geometry_evaluated": 0,
               "stop_too_wide": 0, "blocked_by_opposing_zone": 0, "poor_net_rr": 0,
-              "gap_beyond_levels": 0, "no_entry_bar": 0}
+              "opposing_zone_clear": 0, "net_rr_pass": 0,
+              "gap_beyond_levels": 0, "no_entry_bar": 0, "candidate_setup": 0}
     samples = []
     start64 = None if start is None else np.datetime64(pd.Timestamp(start))
     end64 = None if end is None else np.datetime64(pd.Timestamp(end))
@@ -438,23 +463,39 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
             continue
         a = atr[i]
         if not np.isfinite(a) or a <= 0 or not np.isfinite(vol_mean[i]) or vol_mean[i] <= 0:
+            counts["invalid_indicator"] += 1
             continue
         counts["bars"] += 1
+        counts["regime_identified"] += 1
         rng = h[i] - l[i]
         if rng <= 0:
+            counts["bad_range"] += 1
             continue
         last5 = int(np.searchsorted(t5, ends[i], side="left")) - 1
         if last5 < 20 or t5[last5] + np.timedelta64(5, "m") != ends[i]:
+            counts["missing_completed_5m_event"] += 1
             continue
         day_idx = int(np.searchsorted(daily_ends, ends[i], side="right")) - 1
         if day_idx < 2:
+            counts["insufficient_daily_context"] += 1
             continue
         macro_side = int(np.sign(macro.iloc[day_idx]))
+        regime1 = int(tm["regime"].iloc[i])
+        j4 = int(np.searchsorted(ends4, ends[i], side="right")) - 1
+        regime4 = int(tm4["regime"].iloc[j4]) if j4 >= 0 else RANGE
+        counts["daily_macro_up" if macro_side > 0 else
+               "daily_macro_down" if macro_side < 0 else "daily_macro_flat"] += 1
+        counts["regime1_up" if regime1 > 0 else
+               "regime1_down" if regime1 < 0 else "regime1_range"] += 1
+        counts["regime4_up" if regime4 > 0 else
+               "regime4_down" if regime4 < 0 else "regime4_range"] += 1
         bull = c5[last5] > o5[last5]
         bear = c5[last5] < o5[last5]
         if not (bull or bear):
+            counts["no_reaction_candle"] += 1
             continue
         counts["reaction"] += 1
+        counts["reaction_long" if bull else "reaction_short"] += 1
 
         sel = (piv_conf < i) & (piv_idx >= i - params.zone_lookback)
         prices = piv_price[sel]; weights = np.ones(len(prices)); lastx = piv_idx[sel]
@@ -465,15 +506,33 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
             weights = np.r_[weights, 2.0, 2.0]
             lastx = np.r_[lastx, min(day_start_idx, i), min(day_start_idx, i)]
         tol = max(0.4 * a, 0.001 * c[i])
-        zones = [z for z in cluster_levels(prices, weights, lastx, tol, 0.1 * a)
-                 if z.touches >= params.min_touches]
+        clusters = cluster_levels(prices, weights, lastx, tol, 0.1 * a)
+        counts["liquidity_clusters"] += len(clusters)
+        zones = [z for z in clusters if z.touches >= params.min_touches]
+        counts["clusters_below_touch_threshold"] += len(clusters) - len(zones)
+        counts["zone_valid"] += len(zones)
+        counts["zone_valid_bars"] += int(bool(zones))
         if not zones:
             counts["no_zone"] += 1
+            counts["no_clustered_zone"] += 1
             continue
+        counts["zone_detected"] += 1
 
         for side, cond in ((1, bull), (-1, bear)):
-            if not cond or macro_side == -side:
+            if not cond:
                 continue
+            counts["trend_filter_evaluated"] += 1
+            # Count only a directional reaction which is actually eligible to
+            # reach this filter. Previously the opposite side was counted on
+            # nearly every bar even when no reaction occurred in that direction.
+            if macro_side == -side:
+                counts["trend_countertrend_reaction"] += 1
+                if not allow_countertrend:
+                    counts["trend_blocked_side"] += 1
+                    counts["trend_blocked_long" if side > 0 else "trend_blocked_short"] += 1
+                    continue
+            else:
+                counts["trend_filter_passed"] += 1
             if side == 1:
                 cand = [z for z in zones if l[i] <= z.hi + 0.1 * a and l[i] >= z.lo - a
                         and c[i] >= z.hi and c[i] - z.hi <= 1.5 * a]
@@ -484,11 +543,15 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
                 key = lambda z: abs(h[i] - z.mid)
             if not cand:
                 counts["no_zone"] += 1
+                counts["zone_not_retested"] += 1
                 continue
+            counts["zone_candidate"] += 1
             z = min(cand, key=key)
             # Look for a completed 5m event during the just-closed hour.
             # Its own volume must confirm it, and the reclaim must still hold.
             trigger = None
+            sweep_confirmed = False
+            breakout_confirmed = False
             for j in range(last5, max(20, last5 - 11) - 1, -1):
                 if (not np.isfinite(volume5[j]) or volume5[j] <= 0
                         or df5["volume"].iloc[j] / volume5[j] < params.min_confirmation_volume_ratio):
@@ -501,19 +564,31 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
                     sweep = h5[j] > z.hi and c5[j] <= z.lo
                     breakout = c5[j - 1] >= z.lo > c5[j]
                     held = c5[last5] <= z.lo
-                if held and (sweep or breakout):
-                    trigger = "sweep" if sweep else "breakout"
-                    break
+                if held and sweep:
+                    sweep_confirmed = True
+                    if trigger is None:
+                        trigger = "sweep"
+                if held and breakout:
+                    breakout_confirmed = True
+                    if trigger is None:
+                        trigger = "breakout"
+            counts["sweep_reclaim_confirmed"] += int(sweep_confirmed)
+            counts["breakout_confirmed"] += int(breakout_confirmed)
             if trigger is None:
+                counts["trigger_missing"] += 1
                 continue
+            counts["trigger_confirmed"] += 1
+            counts["sweep_setup" if trigger == "sweep" else "breakout_setup"] += 1
             entry_ref = c[i]
             stop = (min(l[i], z.lo) - 0.25 * a) if side == 1 else (max(h[i], z.hi) + 0.25 * a)
             risk = (entry_ref - stop) * side
             stop_frac = risk / entry_ref
+            counts["stop_geometry_evaluated"] += 1
             if stop_frac < params.min_stop_frac:
                 counts["stop_too_tight"] += 1; continue
             if stop_frac > params.max_stop_frac:
                 counts["stop_too_wide"] += 1; continue
+            counts["stop_valid"] += 1
             if side == 1:
                 opp = [q for q in zones if q.lo > entry_ref]
                 nxt = min(opp, key=lambda q: q.lo).lo if opp else None
@@ -522,6 +597,7 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
                 nxt = max(opp, key=lambda q: q.hi).hi if opp else None
             if nxt is not None and abs(nxt - entry_ref) < 1.5 * risk:
                 counts["blocked_by_opposing_zone"] += 1; continue
+            counts["opposing_zone_clear"] += 1
             target_r = (abs(nxt - entry_ref) / risk) if nxt is not None else params.default_target_r
             target_r = min(target_r, params.max_target_r)
             target = entry_ref + side * target_r * risk
@@ -529,6 +605,7 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
             net_rr = (reward_frac - costs.round_trip) / (stop_frac + costs.round_trip)
             if net_rr < params.min_net_rr:
                 counts["poor_net_rr"] += 1; continue
+            counts["net_rr_pass"] += 1
 
             e5 = int(np.searchsorted(t5, ends[i], side="left"))
             if e5 >= len(t5) or t5[e5] != ends[i]:
@@ -539,9 +616,7 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
                                    (side == -1 and (o5[e5] >= stop or o5[e5] <= target))):
                 counts["gap_beyond_levels"] += 1; continue
 
-            j4 = int(np.searchsorted(ends4, ends[i], side="right")) - 1
-            regime4 = int(tm4["regime"].iloc[j4]) if j4 >= 0 else RANGE
-            regime1 = int(tm["regime"].iloc[i]); strength = float(tm["strength"].iloc[i])
+            strength = float(tm["strength"].iloc[i])
             persist = int(tm["persist"].iloc[i])
             back = slice(max(0, i - 24), i)
             broken = bool((c[back] < z.lo).any()) if side == 1 else bool((c[back] > z.hi).any())
@@ -550,13 +625,16 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
                               target_r, costs.round_trip, broken)
 
             if live_decision:
+                counts["candidate_setup"] += 1
                 samples.append({
                     "symbol": symbol, "side": side, "decision_time": pd.Timestamp(ends[i]),
                     "entry_time": pd.Timestamp(ends[i]), "features": feats,
                     "net_rr": net_rr, "stop_frac": stop_frac, "target_r": target_r,
-                    "regime1": regime1, "align1": regime1 * side,
+                    "regime1": regime1, "regime4": regime4, "align1": regime1 * side,
                     "strength": strength, "persist": persist, "macro_1d": macro_side,
                     "trigger_5m": trigger, "volume_confirmed": True,
+                    "zone_lo": float(z.lo), "zone_hi": float(z.hi),
+                    "zone_mid": float(z.mid), "zone_touches": float(z.touches),
                     "entry_ref_1h": float(entry_ref), "entry_open": None,
                     "stop": float(stop), "target": float(target),
                     "htf_context_asof": htf_context.asof.isoformat(),
@@ -599,6 +677,10 @@ def generate_samples(df5: pd.DataFrame, symbol: str, params: Params = Params(),
                 "parts_fixed": [(float(w), float(q), r) for w, q, r in parts_fix],
                 "parts_hybrid": [(float(w), float(q), r) for w, q, r in parts_run],
             })
+            counts["candidate_setup"] += 1
+    if diagnostics is not None:
+        diagnostics["generation_counts"] = dict(counts)
+        diagnostics["candidate_count"] = len(samples)
     return samples, counts
 
 
