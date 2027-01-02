@@ -23,15 +23,15 @@ from sklearn.metrics import brier_score_loss, log_loss
 ENGINE_FEATURES = {
     "liquidity_sweep_reversal": (
         "trend_alignment", "zone_importance", "sweep_depth_atr",
-        "reclaim_bars", "structure_shift_atr", "relative_volume",
+        "structure_shift_atr", "relative_volume",
         "atr_pct", "target_distance_atr", "stop_distance_atr",
-        "spread_bps", "estimated_cost_bps",
+        "estimated_cost_bps",
     ),
     "breakout_retest_continuation": (
         "trend_alignment", "zone_importance", "breakout_body_fraction",
         "breakout_distance_atr", "relative_volume", "retest_depth_atr",
         "time_to_retest_bars", "structure_shift_atr", "atr_pct",
-        "target_distance_atr", "stop_distance_atr", "spread_bps",
+        "target_distance_atr", "stop_distance_atr",
         "estimated_cost_bps",
     ),
 }
@@ -61,7 +61,7 @@ class ProbabilityArtifact:
     fitted_through: str
     evaluation_through: str
     training_data_sha256: str
-    model_version: str = "dual-target-first-logistic-v1"
+    model_version: str = "dual-target-first-logistic-v2"
     validation_evaluated: bool = False
     validation_metrics: dict | None = None
     production_approved: bool = False
